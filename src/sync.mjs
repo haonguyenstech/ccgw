@@ -490,11 +490,23 @@ export function writeSpace(store, project, docs, spaceId) {
   const existing = data.spaces.find((s) => s.id === spaceId);
   const folder = existing?.folders?.[0]?.path || path.join(store.filesDir, 'Projects', safeName(project.name));
   fs.mkdirSync(folder, { recursive: true });
-  if (project.prompt_template) fs.writeFileSync(path.join(folder, 'Project instructions.md'), project.prompt_template);
+  // Desktop's "Set project instructions" box is the space's `instructions`.
+  // The file keeps what the last sync wrote, so an edit made in Desktop since
+  // (text that is neither empty nor that) is kept, not overwritten.
+  const instrFile = path.join(folder, 'Project instructions.md');
+  let lastSynced = null;
+  try { lastSynced = fs.readFileSync(instrFile, 'utf8'); } catch {}
+  const instructions = project.prompt_template || '';
+  if (instructions) fs.writeFileSync(instrFile, instructions);
   for (const d of docs) fs.writeFileSync(path.join(folder, safeName(d.file_name)), d.content ?? '');
   const now = Date.now();
   const space = existing || { id: spaceId || crypto.randomUUID(), name: project.name, folders: [{ path: folder }], projects: [], links: [], origin: 'user', createdAt: now };
   Object.assign(space, { name: project.name, updatedAt: now });
+  const current = space.instructions?.trim() || '';
+  if (instructions && (!current || current === lastSynced?.trim())) {
+    space.instructions = instructions;
+    delete space.pendingImportedInstructions;
+  }
   if (!existing) data.spaces.push(space);
   writeJson(file, data);
   fs.mkdirSync(path.join(store.base, 'spaces', space.id, 'memory'), { recursive: true });

@@ -210,6 +210,16 @@ try {
     check('sync keeps the shown branch', tr.includes('Thursday.') && !tr.includes('edited-away') && meta.title === 'What is today');
     check('sync puts the chat in its project', meta.spaceId === space.id && meta.userSelectedFolders[0] === space.folder
       && fs.readFileSync(path.join(space.folder, 'Project instructions.md'), 'utf8') === 'Be brief.' && fs.existsSync(path.join(space.folder, 'notes.md')));
+    {
+      const spacesFile = path.join(store.base, 'spaces.json');
+      const get = () => JSON.parse(fs.readFileSync(spacesFile, 'utf8')).spaces.find((s) => s.id === space.id);
+      check('sync fills the project instructions box', get().instructions === 'Be brief.');
+      S.writeSpace(store, { uuid: 'p1', name: 'Demo/Pro', prompt_template: 'Be briefer.' }, [], space.id);
+      check('re-sync updates instructions it wrote', get().instructions === 'Be briefer.');
+      const d = JSON.parse(fs.readFileSync(spacesFile, 'utf8')); d.spaces.find((s) => s.id === space.id).instructions = 'Mine.'; fs.writeFileSync(spacesFile, JSON.stringify(d));
+      S.writeSpace(store, { uuid: 'p1', name: 'Demo/Pro', prompt_template: 'Be brief.' }, [], space.id);
+      check('re-sync keeps instructions edited in Desktop', get().instructions === 'Mine.');
+    }
     check('sync reuses the project on the next run', S.writeSpace(store, { uuid: 'p1', name: 'Demo/Pro' }, [], space.id).id === space.id
       && JSON.parse(fs.readFileSync(path.join(store.base, 'spaces.json'), 'utf8')).spaces.length === 1);
     check('sync sees an untouched copy', S.sessionUntouched(store, rec));

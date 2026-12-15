@@ -1556,6 +1556,7 @@ function remoteProjectFor(api, state, remoteProjects, onCreate = () => {}) {
 }
 
 const instructionsOf = (sp) => {
+  if (sp?.instructions?.trim()) return sp.instructions;
   for (const f of sp?.folders || []) {
     try { return fs.readFileSync(path.join(f.path, 'Project instructions.md'), 'utf8'); } catch {}
   }
