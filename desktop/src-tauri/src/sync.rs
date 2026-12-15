@@ -681,17 +681,28 @@ pub fn write_space(store: &Store, project: &Value, docs: &[Value], space_id: Opt
     let existing = space_id.and_then(|id| spaces.iter().position(|s| s["id"] == id));
     let folder = existing.and_then(|i| spaces[i]["folders"][0]["path"].as_str().map(PathBuf::from)).unwrap_or_else(|| store.files_dir.join("Projects").join(safe_name(name)));
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    if let Some(p) = project["prompt_template"].as_str().filter(|p| !p.is_empty()) { fs::write(folder.join("Project instructions.md"), p).map_err(|e| e.to_string())?; }
+    // Desktop's "Set project instructions" box is the space's `instructions`. The file keeps what the
+    // last sync wrote, so an edit made in Desktop since (neither empty nor that) is kept.
+    let instr_file = folder.join("Project instructions.md");
+    let last_synced = fs::read_to_string(&instr_file).ok();
+    let instructions = project["prompt_template"].as_str().unwrap_or("");
+    if !instructions.is_empty() { fs::write(&instr_file, instructions).map_err(|e| e.to_string())?; }
     for d in docs { fs::write(folder.join(safe_name(d["file_name"].as_str().unwrap_or("doc"))), d["content"].as_str().unwrap_or("")).map_err(|e| e.to_string())?; }
     let now = chrono::Utc::now().timestamp_millis();
-    let id = match existing {
-        Some(i) => { spaces[i]["name"] = json!(name); spaces[i]["updatedAt"] = json!(now); spaces[i]["id"].as_str().unwrap_or("").to_string() }
+    let i = match existing {
+        Some(i) => { spaces[i]["name"] = json!(name); spaces[i]["updatedAt"] = json!(now); i }
         None => {
             let id = space_id.map(String::from).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             spaces.push(json!({"id": id, "name": name, "folders": [{"path": folder.display().to_string()}], "projects": [], "links": [], "origin": "user", "createdAt": now, "updatedAt": now}));
-            id
+            spaces.len() - 1
         }
     };
+    let current = spaces[i]["instructions"].as_str().unwrap_or("").trim().to_string();
+    if !instructions.is_empty() && (current.is_empty() || Some(current.as_str()) == last_synced.as_deref().map(str::trim)) {
+        spaces[i]["instructions"] = json!(instructions);
+        if let Some(o) = spaces[i].as_object_mut() { o.remove("pendingImportedInstructions"); }
+    }
+    let id = spaces[i]["id"].as_str().unwrap_or("").to_string();
     write_json(&file, &data)?;
     fs::create_dir_all(store.base.join("spaces").join(&id).join("memory")).map_err(|e| e.to_string())?;
     Ok(Space { id, folder: folder.display().to_string() })
@@ -1069,6 +1080,8 @@ mod tests {
                 {"uuid": "mX", "sender": "assistant", "created_at": "2026-10-01T10:00:06Z", "content": [{"type": "text", "text": "other branch"}], "parent_message_uuid": "m1"}]});
             let space = write_space(&st, &json!({"name": "Travel", "prompt_template": "Be practical"}), &[json!({"file_name": "notes.md", "content": "x"})], None).unwrap();
             assert!(Path::new(&space.folder).join("Project instructions.md").exists());
+            let spaces = read_json(&st.base.join("spaces.json"), json!({}));
+            assert_eq!(spaces["spaces"][0]["instructions"], "Be practical");
             let rec = write_session(&st, &conv, None, Some(&space), &[]).unwrap();
             let sid = rec["session"].as_str().unwrap().trim_start_matches("local_").to_string();
             let meta = read_json(&st.base.join(format!("local_{sid}.json")), Value::Null);

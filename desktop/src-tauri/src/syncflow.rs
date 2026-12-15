@@ -221,6 +221,7 @@ fn same_name(a: &str, b: &str) -> bool {
 }
 
 fn instructions_of(space: &Value) -> String {
+    if let Some(i) = space["instructions"].as_str().filter(|i| !i.trim().is_empty()) { return i.to_string(); }
     space["folders"].as_array().cloned().unwrap_or_default().iter()
         .find_map(|f| f["path"].as_str().and_then(|p| fs::read_to_string(Path::new(p).join("Project instructions.md")).ok())).unwrap_or_default()
 }
