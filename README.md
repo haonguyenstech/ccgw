@@ -4,10 +4,9 @@
 
 # ccgw
 
-**Run Claude Desktop on your Claude Code login.**
+**Use Claude Code or OpenAI with Claude Desktop.**
 
-A local gateway that turns your logged-in `claude` CLI into the inference backend for Claude Desktop.
-Chat, Cowork, tool calls and artifacts in Desktop all run through Claude Code, plus the connectors you add from the terminal.
+The Node.js gateway connects Claude Desktop to your logged-in `claude` CLI or to OpenAI using your API key. The native macOS gateway uses Claude Code.
 
 <p>
   <img alt="Node 18.17+" src="https://img.shields.io/badge/node-18.17%2B-339933?logo=node.js&logoColor=white" />
@@ -71,11 +70,27 @@ The gateway bridges Desktop's tool calls, streams replies as they come and keeps
 ## Features
 
 ### 🔌 A gateway for Claude Desktop
-- Desktop's **Configure third-party inference → Gateway** points at `http://127.0.0.1:8787`, and every request runs through your installed `claude`: your login, your plan, the newest CLI.
+- Desktop's **Configure third-party inference → Gateway** points at `http://127.0.0.1:8787`. The default provider uses your locally installed `claude` and its login.
 - **Tool calls are bridged**, so Desktop's own tools, Cowork and artifacts work as usual.
 - **Fast follow-ups**: one CLI process stays alive per conversation, and a pre-warmed process is ready for the next new one.
 - **Stop keeps the session**: after Stop, the next message carries on in the same Claude Code session instead of rebuilding it from the transcript.
 - **1M context** models are exposed when your account has them (`expose1m`).
+
+### Use OpenAI as the inference provider
+
+The Node.js gateway can translate Claude Desktop requests to OpenAI Chat Completions.
+In the `ccgw` menu, select **Enter or change OpenAI API key**, paste your key in the hidden prompt, then select **Switch to OpenAI** and **Restart**. The key is stored locally in a separate file with owner-only permissions on macOS and Linux. You can also open the hidden prompt with `ccgw provider key`.
+
+To use a project environment file instead:
+
+```sh
+ccgw provider openai --env-file /path/to/project/.env
+ccgw restart
+```
+
+The file must define `OPENAI_API_KEY`. ccgw stores the file path and reads the key when sending a request. Use `ccgw provider openai --env` to read `OPENAI_API_KEY` from the gateway process's environment instead. The default model is `gpt-5.4-mini`; select another OpenAI model with `--model ID`. Use `--alias claude-opus-5-5` to display it in the Opus 5.5 slot in Claude Desktop. Claude Desktop still connects to ccgw with the base URL and local gateway key shown by `ccgw info`. Start a new chat after switching so the new provider receives a fresh conversation.
+
+OpenAI mode supports text, images, streaming, and client-side function tools. Anthropic hosted tools and document blocks require the Claude Code provider. To switch back, run `ccgw provider claude` and `ccgw restart`. Both providers are also selectable from the terminal menu.
 
 ### 🖥️ One menu for everything
 Run `ccgw` with no arguments: the logo plays in, then a status panel (gateway, Desktop mode, the official Desktop, connectors, permissions, version) sits above the actions. It is keyboard-only, so selecting text in the terminal works as usual. Every item is also a plain command for scripts.

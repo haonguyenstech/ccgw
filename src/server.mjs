@@ -19,9 +19,11 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { HOME_DIR, readConfig } from './config.mjs';
 import { findClaude } from './platform.mjs';
+import { handleOpenAI, openAIModel } from './openai.mjs';
 import { provider, claudeToken, loginRunning, openLogin, timeLeft } from './credential.mjs';
 
 const cfg = readConfig();
+const useOpenAI = cfg.inferenceProvider === 'openai';
 const PORT = Number(process.env.CCGW_PORT || cfg.port);
 const HOST = process.env.CCGW_HOST || cfg.host;
 const API_KEY = cfg.apiKey;
@@ -36,13 +38,13 @@ fs.mkdirSync(WORK_DIR, { recursive: true });
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 // Resolved through the stable launcher path, so CLI self-updates are picked
 // up on the next spawn.
-const CLAUDE_PATH = findClaude(cfg.claudePath);
+const CLAUDE_PATH = useOpenAI ? null : findClaude(cfg.claudePath);
 
 // Desktop runs its CLI with the picked id and no model catalog, so the CLI sizes
 // its context (and when to compact) from the id alone. With expose1m the 1M-capable
 // models are listed once, as "<id>[1m]"; supports_1m stays false because Desktop
 // would otherwise add a duplicate "1M context window" entry per model.
-const MODELS = [
+const MODELS = useOpenAI ? [openAIModel(cfg)] : [
   { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5', anthropic_family_tier: 'opus', is_family_default: true, can1m: true },
   { id: 'claude-sonnet-5', display_name: 'Claude Sonnet 5', anthropic_family_tier: 'sonnet', is_family_default: true, can1m: true },
   { id: 'claude-haiku-4-5-20251001', display_name: 'Claude Haiku 4.5', anthropic_family_tier: 'haiku', is_family_default: true },
@@ -738,7 +740,7 @@ async function handleMessages(req, res) {
 // With a credential provider configured, an expired Claude Code login gets a
 // clear error in Desktop, and (autoLogin) the provider's sign-in opens in a
 // terminal window shortly before it runs out — once per token.
-const CRED = provider(cfg);
+const CRED = useOpenAI ? null : provider(cfg);
 let tokenCache = { at: 0, token: null };
 let openedFor = null;
 let openedAt = 0;
@@ -811,7 +813,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname.replace(/\/+$/, '') || '/';
   try {
-    if (p === '/' || p === '/health') return json(res, 200, { ok: true, name: 'ccgw', version: VERSION, sessions: sessions.size, warm: spares.size });
+    if (p === '/' || p === '/health') return json(res, 200, { ok: true, name: 'ccgw', version: VERSION, provider: cfg.inferenceProvider, sessions: sessions.size, warm: spares.size });
     if (!authorized(req)) return json(res, 401, errBody('authentication_error', 'invalid api key'));
 
     if (req.method === 'POST' && p === '/admin/shutdown') {
@@ -833,6 +835,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && p === '/v1/messages') {
       const body = await readBody(req);
+      if (useOpenAI) return await handleOpenAI(body, res, cfg);
       const expired = credentialProblem();
       // Not 401: Desktop's CLI turns that into a generic "run /login" and drops the message.
       if (expired) return json(res, 400, errBody('invalid_request_error', expired));
@@ -852,7 +855,9 @@ server.requestTimeout = 0;
 server.headersTimeout = 60_000;
 
 server.listen(PORT, HOST, () => {
-  log(`ccgw v${VERSION} listening on http://${HOST}:${PORT} (claude: ${CLAUDE_PATH || 'bundled'})`);
+  const backend = useOpenAI ? openAIModel(cfg).display_name : `claude: ${CLAUDE_PATH || 'bundled'}`;
+  log(`ccgw v${VERSION} listening on http://${HOST}:${PORT} (${backend})`);
+  if (useOpenAI) return;
   // warm one generic process up front, and keep one warm after it is used
   seen.set(spareKey(sha(''), []), 1);
   refillSpare(spareKey(sha(''), []), '', []);

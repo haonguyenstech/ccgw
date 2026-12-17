@@ -10,6 +10,7 @@ export const LOG_FILE = path.join(HOME_DIR, 'gateway.log');
 
 const DEFAULTS = {
   host: '127.0.0.1',
+  inferenceProvider: 'claude',
   port: 8787,
   maxSessions: 12,
   sessionTtlMinutes: 60,

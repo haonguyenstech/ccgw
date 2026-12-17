@@ -8,6 +8,7 @@ import { execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
+import { EventEmitter } from 'node:events';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ccgw-smoke-'));
@@ -348,6 +349,48 @@ try {
     const before = releaseHits;
     const a = await u.checkForUpdate(), b = await u.checkForUpdate();
     check('auto check hits the network once a day', a === '99.0.0' && b === '99.0.0' && releaseHits - before === 1, `hits=${releaseHits - before}`);
+  }
+
+  {
+    const envFile = path.join(home, 'openai.env');
+    const fakeKey = 'smoke-openai-key';
+    fs.writeFileSync(envFile, `export OPENAI_API_KEY="${fakeKey}" # test key\n`);
+    ccgw('provider', 'openai', '--env-file', envFile, '--model', 'gpt-smoke', '--alias', 'claude-opus-5-5');
+    const configText = fs.readFileSync(path.join(home, 'config.json'), 'utf8');
+    check('OpenAI provider saves the source path without the key', configText.includes('openai.env') && !configText.includes(fakeKey));
+    ccgw('restart');
+    const h = await (await fetchAfterRestart(base + '/health')).json();
+    check('OpenAI provider starts without warming Claude Code', h.provider === 'openai' && h.warm === 0);
+    const models = await (await fetchAfterRestart(base + '/v1/models', { headers: auth })).json();
+    check('OpenAI provider advertises the selected model', models.data.length === 1 && models.data[0].id === 'claude-opus-5-5' && models.data[0].display_name.includes('gpt-smoke'));
+    const bad = await fetchAfterRestart(base + '/v1/messages', {
+      method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: '{"messages":[]}',
+    });
+    check('OpenAI provider rejects invalid messages before contacting upstream', bad.status === 400);
+    const { handleOpenAI } = await import('../src/openai.mjs');
+    const fetchBeforeProbe = globalThis.fetch;
+    const budgets = [];
+    try {
+      globalThis.fetch = async (_url, options) => {
+        budgets.push(JSON.parse(options.body).max_completion_tokens);
+        return new Response(JSON.stringify({ choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }] }));
+      };
+      for (const content of ['.', 'Reply in one token.']) {
+        const response = Object.assign(new EventEmitter(), { writeHead() {}, end() {} });
+        await handleOpenAI({
+          max_tokens: 1, messages: [{ role: 'user', content }],
+        }, response, { openAIEnvFile: envFile });
+      }
+    } finally {
+      globalThis.fetch = fetchBeforeProbe;
+    }
+    check('Desktop connection probe gets an OpenAI budget without changing normal requests',
+      budgets.length === 2 && budgets[0] === 32 && budgets[1] === 1);
+
+    ccgw('provider', 'claude');
+    ccgw('restart');
+    const restored = await (await fetchAfterRestart(base + '/health')).json();
+    check('provider switches back to Claude Code', restored.provider === 'claude');
   }
 
   ccgw('stop');

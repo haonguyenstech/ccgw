@@ -17,6 +17,7 @@ import { syncSupported, officialCookies, cachedSession, cacheSession, claudeAi, 
   readTurns, continuedTurns, unansweredQuestion, handoffFacts, briefPrompt, handoffDoc, handoffDocName, looksVietnamese } from '../src/sync.mjs';
 import { logo, animateLogo } from '../src/logo.mjs';
 import { provider, claudeToken, timeLeft, statusLine, loginRunning, openLogin } from '../src/credential.mjs';
+import { OPENAI_ALIASES, OPENAI_DEFAULT_MODEL, readOpenAIKey, saveOpenAIKey } from '../src/openai.mjs';
 import { checkForUpdate, cachedLatest, isNewer, installVersion } from '../src/update.mjs';
 import {
   IS_WIN, sleep, findClaude, claudeAuthStatus, copyToClipboard,
@@ -34,6 +35,13 @@ const bold = (s) => c(1, s), dim = (s) => c(2, s), green = (s) => c(32, s), red 
 
 const RELEASES_URL = 'https://github.com/haonguyenstech/ccgw/releases';
 const baseUrl = (cfg) => `http://${cfg.host}:${cfg.port}`;
+const inferenceLabel = (cfg) => cfg.inferenceProvider === 'openai' ? `OpenAI (${cfg.openAIModel || OPENAI_DEFAULT_MODEL})` : 'Claude Code';
+
+function requireOpenAIKey(cfg) {
+  let key;
+  try { key = readOpenAIKey(cfg); } catch { fail('Cannot read the configured OpenAI key.'); }
+  if (!key) fail('Enter a key with ccgw provider key, set OPENAI_API_KEY, or use --env-file PATH.');
+}
 
 function readPid() {
   try {
@@ -58,6 +66,7 @@ async function health(cfg, timeoutMs = 1500) {
 function printInfo(cfg, { copied } = {}) {
   const rows = [
     ['Connection', 'Gateway'],
+    ['Inference provider', inferenceLabel(cfg)],
     ['Credential kind', 'Static API key'],
     ['Gateway base URL', baseUrl(cfg)],
     ['Gateway API key', cfg.apiKey],
@@ -99,9 +108,12 @@ async function start(args = [], { soft = false, quiet = false } = {}) {
     return true;
   }
 
-  const claudePath = findClaude(cfg.claudePath);
+  const useOpenAI = cfg.inferenceProvider === 'openai';
+  if (useOpenAI) requireOpenAIKey(cfg);
+  const claudePath = useOpenAI ? null : findClaude(cfg.claudePath);
   let auth = null;
-  if (!process.env.CCGW_SKIP_AUTH_CHECK) {
+  if (!useOpenAI && !process.env.CCGW_SKIP_AUTH_CHECK) {
+    const cred = provider(cfg);
     const warn = (msg) => {
       if (!soft) fail(msg);
       console.log(`${accent('!')} ${msg.replace(/ first\.$|, then retry\.$/, '.')} ${dim('Desktop opens anyway; replies need it (then `ccgw restart`).')}`);
@@ -134,7 +146,7 @@ async function start(args = [], { soft = false, quiet = false } = {}) {
   for (let i = 0; i < 60; i++) {
     await sleep(250);
     if (await health(cfg, 500)) {
-      const who = auth ? `Claude Code: ${auth.email || auth.authMethod}` : process.env.CCGW_SKIP_AUTH_CHECK ? 'auth check skipped' : 'not logged in';
+      const who = useOpenAI ? inferenceLabel(cfg) : auth ? `Claude Code: ${auth.email || auth.authMethod}` : process.env.CCGW_SKIP_AUTH_CHECK ? 'auth check skipped' : 'not logged in';
       console.log(green('● ccgw started') + dim(`  (pid ${child.pid}, ${who})`));
       if (!quiet) printInfo(cfg, { copied: !process.env.CCGW_NO_CLIPBOARD && copyToClipboard(cfg.apiKey) });
       return true;
@@ -175,7 +187,68 @@ async function status() {
   } else {
     console.log(red('○ stopped') + dim('  — run `ccgw start`'));
   }
-  if (provider(cfg)) credential(['status']);
+  if (cfg.inferenceProvider === 'claude' && provider(cfg)) credential(['status']);
+}
+
+async function inferenceProvider(args) {
+  const [selected = 'status', ...options] = args;
+  if (selected === 'key' && options.length === 0) return configureOpenAIKey();
+  const cfg = readConfig();
+  const running = await health(cfg);
+  if (selected === 'status' && options.length === 0) {
+    console.log(`Configured inference provider: ${inferenceLabel(cfg)}`);
+    if (running) console.log(`Running inference provider: ${running.provider === 'openai' ? 'OpenAI' : 'Claude Code'}`);
+    return;
+  }
+  const usage = 'Usage: ccgw provider <status|key|claude|openai [--env-file PATH|--env] [--model ID] [--alias CLAUDE_ID]>';
+  if (selected === 'openai') {
+    while (options.length) {
+      const option = options.shift();
+      if (option === '--env') {
+        delete cfg.openAIEnvFile;
+        delete cfg.openAIKeySource;
+        continue;
+      }
+      if (!['--env-file', '--model', '--alias'].includes(option) || !options[0] || options[0].startsWith('--')) fail(usage);
+      const value = options.shift();
+      if (option === '--env-file') {
+        cfg.openAIEnvFile = path.resolve(value);
+        delete cfg.openAIKeySource;
+      } else if (option === '--alias') {
+        if (!Object.hasOwn(OPENAI_ALIASES, value)) fail(`Supported aliases: ${Object.keys(OPENAI_ALIASES).join(', ')}`);
+        cfg.openAIModelAlias = value;
+      } else cfg.openAIModel = value;
+    }
+    requireOpenAIKey(cfg);
+  } else if (selected !== 'claude' || options.length) {
+    fail(usage);
+  }
+  cfg.inferenceProvider = selected;
+  writeConfig(cfg);
+  console.log(green(`Inference provider: ${inferenceLabel(cfg)}`));
+  console.log(dim(running ? 'Run ccgw restart to apply the change.' : 'Run ccgw start to start the gateway.'));
+}
+
+async function configureOpenAIKey() {
+  if (!interactive()) fail('Run ccgw provider key in an interactive terminal.');
+  const key = await prompt('Paste your OpenAI API key (hidden, Enter to save or Ctrl+C to cancel)', { secret: true });
+  if (!key) return;
+  if (!/^sk-[A-Za-z0-9_-]+$/.test(key)) fail('Enter an OpenAI API key starting with sk-.');
+
+  const cfg = readConfig();
+  try {
+    saveOpenAIKey(key);
+  } catch {
+    fail('Could not save the OpenAI API key.');
+  }
+  cfg.openAIKeySource = 'saved';
+  writeConfig(cfg);
+  console.log(green('OpenAI API key saved.'));
+  if (cfg.inferenceProvider !== 'openai') {
+    console.log(dim('Select Switch to OpenAI in the menu, or run ccgw provider openai.'));
+  } else {
+    console.log(dim('Run ccgw restart to apply the key.'));
+  }
 }
 
 // ---------------------------------------------------------------- credential provider
@@ -950,6 +1023,8 @@ function help() {
   ccgw info                    print the values to paste into Claude Desktop
   ccgw copy url|key            copy base URL or API key to the clipboard
   ccgw rotate-key              generate a new API key (restart required)
+  ccgw provider <status|key|claude|openai [--env-file PATH|--env] [--model ID] [--alias CLAUDE_ID]>
+                               select the inference provider (restart to apply)
   ccgw logs [-f]               show / follow the log
   ccgw update [--check]        install the latest release (--check: only report)
 
@@ -1074,6 +1149,7 @@ async function run(cmd, args) {
     case 'figma': return figma(args);
     case 'permissions': case 'perms': return permissions(args);
     case 'credential': case 'cred': return credential(args);
+    case 'provider': return inferenceProvider(args);
     case 'update': case 'upgrade': return update(args);
     case '-v': case '--version': case 'version': return console.log(VERSION);
     case 'logo': return animateLogo(VERSION);
@@ -1110,8 +1186,9 @@ async function menu() {
         ['Gateway', up
           ? `${green('● running')}  ${dim(baseUrl(cfg))}${h.sessions ? dim(` · ${h.sessions} chat${h.sessions > 1 ? 's' : ''}`) : ''}`
           : `${red('○ stopped')}  ${dim('Claude Desktop cannot answer until it starts')}`],
+        ['Inference', inferenceLabel(cfg)],
         ...(desktopSupported ? [
-          ['Desktop', mode === 'gateway' ? `${accent('◆')} gateway mode ${dim('(uses Claude Code)')}` : `◇ login mode ${dim('(claude.ai account)')}`],
+          ['Desktop', mode === 'gateway' ? `${accent('◆')} gateway mode` : `◇ login mode ${dim('(claude.ai account)')}`],
           ...(officialSupported && (officialRunning() || officialSession())
             ? [['Official', `${officialRunning() ? green('● running') : '○ closed'} ${dim(officialSession() ? '· claude.ai, signed in' : '· not signed in')}`]] : []),
           ['Connectors', names.length ? names.slice(0, 4).join(dim(', ')) + (names.length > 4 ? dim(` +${names.length - 4}`) : '') : dim('none')],
@@ -1126,9 +1203,12 @@ async function menu() {
         up ? { label: 'Stop', value: 'stop' } : { label: 'Start', value: 'start', hint: 'needed for gateway mode' },
         { label: 'Restart', value: 'restart', disabled: !up },
         { label: 'Connection info', value: 'info', hint: 'URL + key for Claude Desktop' },
+        { label: 'Switch to Claude Code', value: 'provider-claude', disabled: cfg.inferenceProvider === 'claude' },
+        { label: 'Switch to OpenAI', value: 'provider-openai', disabled: cfg.inferenceProvider === 'openai' },
+        { label: 'Enter or change OpenAI API key', value: 'provider-key', hint: 'hidden input' },
         ...(desktopSupported ? [
           { section: 'Claude Desktop' },
-          { label: 'Open gateway Desktop', value: 'open-gateway', hint: up ? 'Claude Code' : 'starts the gateway too' },
+          { label: 'Open gateway Desktop', value: 'open-gateway', hint: up ? inferenceLabel(cfg) : 'starts the gateway too' },
           ...(officialSupported ? [
             { label: 'Open official Desktop', value: 'official', hint: officialSession() ? 'claude.ai, next to the gateway one' : 'sign in once with claude.ai' },
             { label: 'Open both', value: 'both', hint: 'gateway + claude.ai Desktop side by side' },
@@ -1168,6 +1248,9 @@ async function menu() {
           case 'stop': await stop(); break;
           case 'restart': await stop({ quiet: true }); await start([]); break;
           case 'info': printInfo(cfg); break;
+          case 'provider-claude': await inferenceProvider(['claude']); break;
+          case 'provider-openai': await inferenceProvider(['openai']); break;
+          case 'provider-key': await configureOpenAIKey(); break;
           case 'open-gateway': await openGateway(); break;
           case 'official': await official([]); break;
           case 'both': await openBoth(); break;

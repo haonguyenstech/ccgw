@@ -1,6 +1,7 @@
 // Minimal interactive prompts (no dependencies): an arrow-key
 // list selector and a line input. Works in macOS terminals and Windows Terminal/PowerShell.
 import readline from 'node:readline';
+import { Writable } from 'node:stream';
 
 const ESC = '\x1b[';
 const color = process.stdout.isTTY && !process.env.NO_COLOR;
@@ -321,13 +322,20 @@ export function checklist(title, items, { verb = 'sync' } = {}) {
 }
 
 // Resolves to the typed line (trimmed), or null if left empty / cancelled.
-export function prompt(question, { placeholder } = {}) {
+export function prompt(question, { placeholder, secret = false } = {}) {
   return new Promise((resolve) => {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    const { stdin, stdout } = process;
+    const label = `${bold(question)}${placeholder ? ' ' + dim(placeholder) : ''} `;
+    const output = secret ? new Writable({ write(_chunk, _encoding, done) { done(); } }) : stdout;
+    const rl = readline.createInterface({ input: stdin, output, terminal: secret ? true : undefined });
+    if (secret) {
+      stdout.write(label);
+      rl.once('close', () => stdout.write('\n'));
+    }
     let answered = false;
     rl.on('SIGINT', () => rl.close());
     rl.on('close', () => { if (!answered) resolve(null); });
-    rl.question(`${bold(question)}${placeholder ? ' ' + dim(placeholder) : ''} `, (a) => {
+    rl.question(secret ? '' : label, (a) => {
       answered = true;
       rl.close();
       resolve(a.trim() || null);

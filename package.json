@@ -1,7 +1,7 @@
 {
   "name": "ccgw",
-  "version": "0.3.27",
-  "description": "Use your Claude Code CLI login as an inference gateway for Claude Desktop",
+  "version": "0.3.28",
+  "description": "Claude Code and OpenAI inference gateway for Claude Desktop",
   "type": "module",
   "bin": {
     "ccgw": "bin/ccgw.mjs"
