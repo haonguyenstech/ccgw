@@ -88,7 +88,7 @@ ccgw provider openai --env-file /path/to/project/.env
 ccgw restart
 ```
 
-The file must define `OPENAI_API_KEY`. ccgw stores the file path and reads the key when sending a request. Use `ccgw provider openai --env` to read `OPENAI_API_KEY` from the gateway process's environment instead. The default model is `gpt-5.4-mini`; select another OpenAI model with `--model ID`. Use `--alias claude-opus-5-5` to display it in the Opus 5.5 slot in Claude Desktop. Claude Desktop still connects to ccgw with the base URL and local gateway key shown by `ccgw info`. Start a new chat after switching so the new provider receives a fresh conversation.
+The file must define `OPENAI_API_KEY`. ccgw stores the file path and reads the key when sending a request. Use `ccgw provider openai --env` to read `OPENAI_API_KEY` from the gateway process's environment instead. The default model is `gpt-5.4-mini`; select another OpenAI model with `--model ID`. To map GPT-6.2 Sol to the Opus 5.5 slot, choose **Set OpenAI model and Claude slot** in the menu, enter `gpt-6.2-sol`, and select **Opus 5.5**. The command-line equivalent is `ccgw provider openai --model gpt-6.2-sol --alias claude-opus-5-5`. Claude Desktop still connects to ccgw with the base URL and local gateway key shown by `ccgw info`. Start a new chat after switching so the new provider receives a fresh conversation.
 
 OpenAI mode supports text, images, streaming, and client-side function tools. Anthropic hosted tools and document blocks require the Claude Code provider. To switch back, run `ccgw provider claude` and `ccgw restart`. Both providers are also selectable from the terminal menu.
 

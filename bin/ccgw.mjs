@@ -251,6 +251,26 @@ async function configureOpenAIKey() {
   }
 }
 
+async function configureOpenAIModel() {
+  const cfg = readConfig();
+  const model = await prompt('OpenAI model ID', {
+    placeholder: `(current: ${cfg.openAIModel || OPENAI_DEFAULT_MODEL}, e.g. gpt-6.2-sol)`,
+  });
+  if (!model) return;
+  const aliases = Object.entries(OPENAI_ALIASES).map(([id, alias]) => ({ label: alias.name, value: id }));
+  const current = aliases.findIndex((alias) => alias.value === (cfg.openAIModelAlias || 'claude-sonnet-5'));
+  const alias = await select('Claude Desktop model slot', aliases, { initial: current });
+  if (!alias) return;
+
+  cfg.openAIModel = model;
+  cfg.openAIModelAlias = alias;
+  writeConfig(cfg);
+  console.log(green(`${OPENAI_ALIASES[alias].name} → ${model}`));
+  console.log(dim(cfg.inferenceProvider === 'openai'
+    ? 'Choose Restart to apply the model, or Start if the gateway is stopped.'
+    : 'Choose Switch to OpenAI to use this mapping.'));
+}
+
 // ---------------------------------------------------------------- credential provider
 
 // "3h 12m left" in green, under an hour in the accent color, red once expired.
@@ -1206,6 +1226,7 @@ async function menu() {
         { label: 'Switch to Claude Code', value: 'provider-claude', disabled: cfg.inferenceProvider === 'claude' },
         { label: 'Switch to OpenAI', value: 'provider-openai', disabled: cfg.inferenceProvider === 'openai' },
         { label: 'Enter or change OpenAI API key', value: 'provider-key', hint: 'hidden input' },
+        { label: 'Set OpenAI model and Claude slot', value: 'provider-model' },
         ...(desktopSupported ? [
           { section: 'Claude Desktop' },
           { label: 'Open gateway Desktop', value: 'open-gateway', hint: up ? inferenceLabel(cfg) : 'starts the gateway too' },
@@ -1251,6 +1272,7 @@ async function menu() {
           case 'provider-claude': await inferenceProvider(['claude']); break;
           case 'provider-openai': await inferenceProvider(['openai']); break;
           case 'provider-key': await configureOpenAIKey(); break;
+          case 'provider-model': await configureOpenAIModel(); break;
           case 'open-gateway': await openGateway(); break;
           case 'official': await official([]); break;
           case 'both': await openBoth(); break;

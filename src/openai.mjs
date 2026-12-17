@@ -65,6 +65,11 @@ function textContent(content) {
 
 function userPart(block) {
   if (block.type === 'text') return { type: 'text', text: block.text };
+  if (block.type === 'tool_reference' && typeof block.tool_name === 'string' && block.tool_name) {
+    // Tool definitions are already forwarded in the request's tools array.
+    // Preserve the discovery result as text that OpenAI can associate with them.
+    return { type: 'text', text: `Tool reference: ${block.tool_name}` };
+  }
   if (block.type === 'image') {
     const { type, media_type, data, url } = block.source || {};
     if (type === 'url' && url) return { type: 'image_url', image_url: { url } };
@@ -100,13 +105,13 @@ function messagesFor(body) {
         if (block.type === 'tool_result') {
           // OpenAI tool messages take text. Keep images from tool results in the
           // following user message, after all tool calls have been answered.
-          const result = blocks(block.content);
+          const result = blocks(block.content).map(userPart);
           const text = textContent(result);
           messages.push({
             role: 'tool', tool_call_id: block.tool_use_id,
             content: (block.is_error ? 'Tool error: ' : '') + (text || '(tool returned no text)'),
           });
-          parts.push(...result.filter((part) => part.type !== 'text').map(userPart));
+          parts.push(...result.filter((part) => part.type !== 'text'));
         } else {
           parts.push(userPart(block));
         }

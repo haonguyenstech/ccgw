@@ -387,6 +387,36 @@ try {
     check('Desktop connection probe gets an OpenAI budget without changing normal requests',
       budgets.length === 2 && budgets[0] === 32 && budgets[1] === 1);
 
+    const references = [{ type: 'tool_reference', tool_name: 'fixture_lookup' }];
+    const searchResult = {
+      role: 'user',
+      content: [{ type: 'tool_result', tool_use_id: 'toolu_search', content: references }, ...references],
+    };
+    let toolSearchRequest;
+    try {
+      globalThis.fetch = async (_url, options) => {
+        toolSearchRequest = JSON.parse(options.body);
+        return new Response(JSON.stringify({ output: [] }));
+      };
+      const response = Object.assign(new EventEmitter(), { writeHead() {}, end() {} });
+      await handleOpenAI({
+        max_tokens: 128,
+        messages: [
+          { role: 'user', content: 'Find the fixture tool.' },
+          { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_search', name: 'search_tools', input: {} }] },
+          searchResult,
+        ],
+        tools: [{ name: 'fixture_lookup', defer_loading: true, input_schema: { type: 'object' } }],
+      }, response, { openAIEnvFile: envFile, openAIModel: 'gpt-6.2-sol' });
+    } finally {
+      globalThis.fetch = fetchBeforeProbe;
+    }
+    check('OpenAI keeps discovered tools and translates Anthropic tool references',
+      toolSearchRequest?.tools[0].name === 'fixture_lookup'
+      && toolSearchRequest.input.some((item) => item.type === 'function_call_output'
+        && item.call_id === 'toolu_search' && item.output.includes('fixture_lookup'))
+      && toolSearchRequest.input.at(-1).content[0].text.includes('fixture_lookup'));
+
     ccgw('provider', 'claude');
     ccgw('restart');
     const restored = await (await fetchAfterRestart(base + '/health')).json();
