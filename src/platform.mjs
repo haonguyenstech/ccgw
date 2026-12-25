@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 
 export const IS_WIN = process.platform === 'win32';
 export const IS_MAC = process.platform === 'darwin';
@@ -43,6 +43,34 @@ export function findClaude(override) {
   } catch {
     return undefined;
   }
+}
+
+// The command that runs Codex: its launcher, or node with the script behind npm's
+// Windows shim (a .cmd cannot be spawned directly). Undefined when not installed.
+export function findCodex(override) {
+  if (override) return /\.m?js$/.test(override) ? [process.execPath, override] : [override];
+  try {
+    if (!IS_WIN) {
+      const found = run('/bin/sh', ['-lc', 'command -v codex']).trim();
+      return found ? [found] : undefined;
+    }
+    let hits = [];
+    try { hits = run('where.exe', ['codex']).split(/\r?\n/).map((s) => s.trim()).filter(Boolean); } catch {}
+    hits.push(path.join(process.env.APPDATA || '', 'npm', 'codex.cmd')); // npm's folder is not always on PATH
+    const exe = hits.find((h) => h.toLowerCase().endsWith('.exe'));
+    if (exe) return [exe];
+    const script = hits.map((h) => path.join(path.dirname(h), 'node_modules', '@openai', 'codex', 'bin', 'codex.js')).find((f) => fs.existsSync(f));
+    return script ? [process.execPath, script] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** How Codex is signed in ("ChatGPT", "an API key"), or null. */
+export function codexLogin([command, ...args]) {
+  const r = spawnSync(command, [...args, 'login', 'status'], { encoding: 'utf8', timeout: 15_000, windowsHide: true });
+  if (r.status !== 0) return null;
+  return `${r.stdout}${r.stderr}`.match(/Logged in using (ChatGPT|an API key)/i)?.[1] || 'Codex';
 }
 
 export function claudeAuthStatus(claudePath) {
@@ -100,6 +128,34 @@ export function officialDir() {
   if (FAKE_DESKTOP) return path.join(process.env.CCGW_DESKTOP_DIR, 'official', 'Claude-Official');
   if (IS_WIN) return officialDirCandidates()[0] || path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Claude');
   return path.join(os.homedir(), 'Library', 'Application Support', 'Claude-Official');
+}
+
+/**
+ * Whether a closed official Desktop still holds a claude.ai session: its cookie file
+ * has an unexpired sessionKey. Null when that cannot be told (no file yet, locked by
+ * a running Desktop, no SQLite at hand).
+ */
+export function officialCookieAlive(dir) {
+  const from = [path.join(dir, 'Network'), dir].find((d) => fs.existsSync(path.join(d, 'Cookies')));
+  if (!from) return null;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccgw-cookies-'));
+  // Expiry is in microseconds since 1601; 0 is a cookie without one.
+  const sql = "select count(*) as n from cookies where host_key in ('.claude.ai','claude.ai') and name in ('sessionKey','sessionKeyV3')"
+    + ` and (expires_utc = 0 or expires_utc > ${(Date.now() + 11_644_473_600_000)}000)`;
+  try {
+    for (const f of ['Cookies', 'Cookies-journal', 'Cookies-wal']) if (fs.existsSync(path.join(from, f))) fs.copyFileSync(path.join(from, f), path.join(tmp, f));
+    const db = path.join(tmp, 'Cookies');
+    if (IS_MAC) return Number(execFileSync('/usr/bin/sqlite3', [db, sql], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })) > 0;
+    const emitWarning = process.emitWarning; // node:sqlite warns that it is experimental
+    process.emitWarning = () => {};
+    try {
+      const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+      const store = new DatabaseSync(db);
+      try { return Number(store.prepare(sql).get().n) > 0; } finally { store.close(); }
+    } finally { process.emitWarning = emitWarning; }
+  } catch { return null; } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
+  }
 }
 
 // Windows: MSIX builds that virtualize %APPDATA% keep it in the package's
@@ -251,14 +307,19 @@ function launchDesktop() {
   }
 }
 
+// Since 4.16, a Desktop that has a gateway set up and starts in claude.ai mode without
+// a live session goes back to the gateway by itself, which made the official one vanish
+// at its sign-in page on Windows. Desktop's own switch for "I am here to sign in".
+const SIGN_IN_SWITCH = '--claude-first-party-sign-in';
+
 function launchOfficial() {
   if (IS_MAC) return run('open', ['-n', '-a', 'Claude', '--args', `--user-data-dir=${officialDir()}`]);
   const squirrel = path.join(process.env.LOCALAPPDATA || '', 'AnthropicClaude', 'claude.exe');
   if (fs.existsSync(squirrel)) {
-    spawn(squirrel, [], { detached: true, stdio: 'ignore', windowsHide: false }).unref();
+    spawn(squirrel, [SIGN_IN_SWITCH], { detached: true, stdio: 'ignore', windowsHide: false }).unref();
     return;
   }
-  ps(`$a = Get-StartApps | Where-Object { $_.Name -eq 'Claude' } | Select-Object -First 1; if ($a) { Start-Process ("shell:AppsFolder\\" + $a.AppID) }`);
+  ps(`$a = Get-StartApps | Where-Object { $_.Name -eq 'Claude' } | Select-Object -First 1; if ($a) { Start-Process ("shell:AppsFolder\\" + $a.AppID) -ArgumentList '${SIGN_IN_SWITCH}' }`);
 }
 
 // Succeeds only once a Desktop process that wasn't there before shows up.

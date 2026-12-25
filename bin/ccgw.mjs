@@ -17,12 +17,20 @@ import { syncSupported, officialCookies, cachedSession, cacheSession, claudeAi, 
   readTurns, continuedTurns, unansweredQuestion, handoffFacts, briefPrompt, handoffDoc, handoffDocName, looksVietnamese } from '../src/sync.mjs';
 import { logo, animateLogo } from '../src/logo.mjs';
 import { provider, claudeToken, timeLeft, statusLine, loginRunning, openLogin } from '../src/credential.mjs';
-import { OPENAI_ALIASES, OPENAI_DEFAULT_MODEL, readOpenAIKey, saveOpenAIKey } from '../src/openai.mjs';
+import { readAnthropicKey } from '../src/anthropic.mjs';
+import { DEEPSEEK_ALIASES, deepSeekSlots, listDeepSeekModels, mapDeepSeekModel, readDeepSeekKey } from '../src/deepseek.mjs';
+import { CODEX_ALIASES, codexSlots, listCodexModels, mapCodexModel } from '../src/codex.mjs';
+import { isReady, SOURCES, standIns } from '../src/route.mjs';
+import { readUsage, sumBy } from '../src/usage.mjs';
+import { testApiKey } from '../src/provider-test.mjs';
+import { saveApiKey } from '../src/api-key.mjs';
+import { listOpenAIModels, mapOpenAIModel, OPENAI_ALIASES, openAIModels, openAISlots, readOpenAIKey } from '../src/openai.mjs';
 import { checkForUpdate, cachedLatest, isNewer, installVersion } from '../src/update.mjs';
 import {
+  codexLogin, findCodex,
   IS_WIN, sleep, findClaude, claudeAuthStatus, copyToClipboard,
   desktop3pDir, desktopSupported, quitDesktop, openDesktop, desktopRunning,
-  officialSupported, officialDir, officialDirCandidates, officialProcDirs, officialRunning, openOfficial, quitOfficial,
+  officialCookieAlive, officialSupported, officialDir, officialDirCandidates, officialProcDirs, officialRunning, openOfficial, quitOfficial,
 } from '../src/platform.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -35,12 +43,25 @@ const bold = (s) => c(1, s), dim = (s) => c(2, s), green = (s) => c(32, s), red 
 
 const RELEASES_URL = 'https://github.com/haonguyenstech/ccgw/releases';
 const baseUrl = (cfg) => `http://${cfg.host}:${cfg.port}`;
-const inferenceLabel = (cfg) => cfg.inferenceProvider === 'openai' ? `OpenAI (${cfg.openAIModel || OPENAI_DEFAULT_MODEL})` : 'Claude Code';
+const API_PROVIDERS = {
+  openai: { name: 'OpenAI', key: 'OPENAI_API_KEY', prefix: 'sk-', setting: 'openAI', readKey: readOpenAIKey },
+  anthropic: { name: 'Anthropic', key: 'ANTHROPIC_API_KEY', prefix: 'sk-ant-', setting: 'anthropic', readKey: readAnthropicKey },
+  deepseek: { name: 'DeepSeek', key: 'DEEPSEEK_API_KEY', prefix: 'sk-', setting: 'deepseek', readKey: readDeepSeekKey },
+};
+// Providers whose models can be chosen for each Claude model.
+const MODEL_MAPS = {
+  openai: { aliases: OPENAI_ALIASES, slots: openAISlots, map: mapOpenAIModel, list: listOpenAIModels },
+  deepseek: { aliases: DEEPSEEK_ALIASES, slots: deepSeekSlots, map: mapDeepSeekModel, list: listDeepSeekModels },
+  codex: { aliases: CODEX_ALIASES, slots: codexSlots, map: mapCodexModel, list: listCodexModels },
+};
+const providerLabel = (id) => id === 'anthropic' ? 'Anthropic API' : id === 'openai' ? 'OpenAI' : id === 'deepseek' ? 'DeepSeek' : id === 'codex' ? 'Codex CLI' : 'Claude Code';
+const inferenceLabel = (cfg) => providerLabel(cfg.inferenceProvider);
 
-function requireOpenAIKey(cfg) {
+function requireApiKey(cfg, id) {
+  const { name, key: envName, readKey } = API_PROVIDERS[id];
   let key;
-  try { key = readOpenAIKey(cfg); } catch { fail('Cannot read the configured OpenAI key.'); }
-  if (!key) fail('Enter a key with ccgw provider key, set OPENAI_API_KEY, or use --env-file PATH.');
+  try { key = readKey(cfg); } catch { fail(`Cannot read the configured ${name} key.`); }
+  if (!key) fail(`Enter a key with ccgw provider key ${id}, set ${envName}, or use --env-file PATH.`);
 }
 
 function readPid() {
@@ -108,11 +129,17 @@ async function start(args = [], { soft = false, quiet = false } = {}) {
     return true;
   }
 
-  const useOpenAI = cfg.inferenceProvider === 'openai';
-  if (useOpenAI) requireOpenAIKey(cfg);
-  const claudePath = useOpenAI ? null : findClaude(cfg.claudePath);
+  const useApi = Object.hasOwn(API_PROVIDERS, cfg.inferenceProvider);
+  if (useApi) requireApiKey(cfg, cfg.inferenceProvider);
+  const useCodex = cfg.inferenceProvider === 'codex';
+  if (useCodex && !process.env.CCGW_SKIP_AUTH_CHECK) {
+    const result = await testProvider(cfg, 'codex');
+    if (!result.ok && !soft) fail(`${result.message}.`);
+    if (!result.ok) console.log(`${accent('!')} ${result.message}. ${dim('Desktop opens anyway; replies need it.')}`);
+  }
+  const claudePath = useApi || useCodex ? null : findClaude(cfg.claudePath);
   let auth = null;
-  if (!useOpenAI && !process.env.CCGW_SKIP_AUTH_CHECK) {
+  if (!useApi && !useCodex && !process.env.CCGW_SKIP_AUTH_CHECK) {
     const cred = provider(cfg);
     const warn = (msg) => {
       if (!soft) fail(msg);
@@ -146,7 +173,7 @@ async function start(args = [], { soft = false, quiet = false } = {}) {
   for (let i = 0; i < 60; i++) {
     await sleep(250);
     if (await health(cfg, 500)) {
-      const who = useOpenAI ? inferenceLabel(cfg) : auth ? `Claude Code: ${auth.email || auth.authMethod}` : process.env.CCGW_SKIP_AUTH_CHECK ? 'auth check skipped' : 'not logged in';
+      const who = useApi || useCodex ? inferenceLabel(cfg) : auth ? `Claude Code: ${auth.email || auth.authMethod}` : process.env.CCGW_SKIP_AUTH_CHECK ? 'auth check skipped' : 'not logged in';
       console.log(green('● ccgw started') + dim(`  (pid ${child.pid}, ${who})`));
       if (!quiet) printInfo(cfg, { copied: !process.env.CCGW_NO_CLIPBOARD && copyToClipboard(cfg.apiKey) });
       return true;
@@ -190,37 +217,110 @@ async function status() {
   if (cfg.inferenceProvider === 'claude' && provider(cfg)) credential(['status']);
 }
 
+// CCGW_TEST_KEY tries a key that is not saved yet; it stays out of the process list.
+async function testProvider(cfg, id) {
+  if (id === 'claude') {
+    const claudePath = findClaude(cfg.claudePath);
+    if (!claudePath) return { ok: false, code: 'not_installed', message: 'Claude Code CLI not found' };
+    const auth = claudeAuthStatus(claudePath);
+    return auth?.loggedIn ? { ok: true, detail: auth.email || auth.authMethod }
+      : { ok: false, code: 'not_logged_in', message: 'Claude Code CLI is not logged in' };
+  }
+  if (id === 'codex') {
+    const command = findCodex(cfg.codexPath);
+    if (!command) return { ok: false, code: 'not_installed', message: 'Codex CLI not found (install it with: npm i -g @openai/codex)' };
+    const login = codexLogin(command);
+    return login ? { ok: true, detail: login } : { ok: false, code: 'not_logged_in', message: 'Codex CLI is not signed in (run: codex login)' };
+  }
+  let key = process.env.CCGW_TEST_KEY;
+  try { key ||= API_PROVIDERS[id].readKey(cfg); } catch {}
+  return key ? testApiKey(id, key) : { ok: false, code: 'no_key', message: 'no API key is configured' };
+}
+
 async function inferenceProvider(args) {
   const [selected = 'status', ...options] = args;
-  if (selected === 'key' && options.length === 0) return configureOpenAIKey();
+  if (selected === 'key' && options.length <= 1 && Object.hasOwn(API_PROVIDERS, options[0] || 'openai')) {
+    return configureApiKey(options[0] || 'openai');
+  }
   const cfg = readConfig();
-  const running = await health(cfg);
-  if (selected === 'status' && options.length === 0) {
-    console.log(`Configured inference provider: ${inferenceLabel(cfg)}`);
-    if (running) console.log(`Running inference provider: ${running.provider === 'openai' ? 'OpenAI' : 'Claude Code'}`);
+  // `models` and `map` are about OpenAI unless another provider is named first.
+  const mapId = Object.hasOwn(MODEL_MAPS, options[0] ?? '') ? options[0] : 'openai';
+  const mapArgs = options[0] === mapId ? options.slice(1) : options;
+  if (selected === 'auto') return autoRoute(options);
+  if (selected === 'models' && (mapArgs.length === 0 || mapArgs.join() === '--json')) {
+    const { slots, list } = MODEL_MAPS[mapId];
+    let models = [], error;
+    try { models = await list(cfg); } catch (e) { error = e.message; }
+    if (mapArgs.length) return console.log(JSON.stringify({ slots: slots(cfg), models, error }));
+    if (error) fail(error);
+    for (const model of models) console.log(model);
     return;
   }
-  const usage = 'Usage: ccgw provider <status|key|claude|openai [--env-file PATH|--env] [--model ID] [--alias CLAUDE_ID]>';
-  if (selected === 'openai') {
+  if (selected === 'test') {
+    const [id = cfg.inferenceProvider, format] = options;
+    if (!['claude', 'codex'].includes(id) && !Object.hasOwn(API_PROVIDERS, id)) fail('Usage: ccgw provider test [claude|codex|anthropic|openai|deepseek] [--json]');
+    const result = await testProvider(cfg, id);
+    if (format === '--json') return console.log(JSON.stringify(result));
+    if (!result.ok) fail(`${providerLabel(id)}: ${result.message}`);
+    console.log(green(`✓ ${providerLabel(id)} works`) + dim(result.detail ? `  (${result.detail})` : ''));
+    return;
+  }
+  const running = await health(cfg);
+  if (selected === 'map' && mapArgs.length) {
+    const { aliases, slots, map } = MODEL_MAPS[mapId];
+    for (const option of mapArgs) {
+      const [, id, model] = option.match(/^([^=]+)=([\w.:-]*)$/) || [];
+      if (!Object.hasOwn(aliases, id ?? '')) fail(`Use CLAUDE_ID=MODEL (empty MODEL = default) with one of: ${Object.keys(aliases).join(', ')}`);
+      map(cfg, id, model);
+    }
+    writeConfig(cfg);
+    for (const slot of slots(cfg)) console.log(`  ${slot.name} · ${providerLabel(mapId)} ${slot.model}`);
+    console.log(green(`${providerLabel(mapId)} models mapped.`) + (running?.provider === mapId ? dim(' Run ccgw restart to apply the change.') : ''));
+    return;
+  }
+  if (selected === 'status' && options.length === 0) {
+    console.log(`Configured inference provider: ${inferenceLabel(cfg)}`);
+    if (running) console.log(`Running inference provider: ${providerLabel(running.provider)}`);
+    if (cfg.inferenceProvider === 'openai') {
+      for (const model of openAIModels(cfg)) console.log(`  ${model.display_name}`);
+    }
+    return;
+  }
+  const usage = 'Usage: ccgw provider status | models [openai|deepseek|codex] [--json] | map [openai|deepseek|codex] CLAUDE_ID=MODEL… | auto [on|off|order LIST] | test [ID] [--json] | key [openai|anthropic|deepseek] | claude | codex | openai [--env-file PATH|--env] [--model ID] [--alias CLAUDE_ID] [--auto] | anthropic|deepseek [--env-file PATH|--env]';
+  if (Object.hasOwn(API_PROVIDERS, selected)) {
+    const { setting } = API_PROVIDERS[selected];
+    const envFileKey = setting + 'EnvFile';
+    const sourceKey = setting + 'KeySource';
+    const allowed = selected === 'openai' ? ['--env-file', '--model', '--alias'] : ['--env-file'];
     while (options.length) {
       const option = options.shift();
-      if (option === '--env') {
-        delete cfg.openAIEnvFile;
-        delete cfg.openAIKeySource;
+      if (selected === 'openai' && option === '--auto') {
+        delete cfg.openAIModel;
+        delete cfg.openAIModelAlias;
+        delete cfg.openAIModelMap;
         continue;
       }
-      if (!['--env-file', '--model', '--alias'].includes(option) || !options[0] || options[0].startsWith('--')) fail(usage);
+      if (option === '--env') {
+        delete cfg[envFileKey];
+        delete cfg[sourceKey];
+        continue;
+      }
+      if (!allowed.includes(option) || !options[0] || options[0].startsWith('--')) fail(usage);
       const value = options.shift();
       if (option === '--env-file') {
-        cfg.openAIEnvFile = path.resolve(value);
-        delete cfg.openAIKeySource;
+        cfg[envFileKey] = path.resolve(value);
+        delete cfg[sourceKey];
       } else if (option === '--alias') {
         if (!Object.hasOwn(OPENAI_ALIASES, value)) fail(`Supported aliases: ${Object.keys(OPENAI_ALIASES).join(', ')}`);
         cfg.openAIModelAlias = value;
-      } else cfg.openAIModel = value;
+      } else {
+        // The older single override stands alone: every other slot is at its default.
+        delete cfg.openAIModelMap;
+        cfg.openAIModel = value;
+      }
     }
-    requireOpenAIKey(cfg);
-  } else if (selected !== 'claude' || options.length) {
+    requireApiKey(cfg, selected);
+  } else if (!['claude', 'codex'].includes(selected) || options.length) {
     fail(usage);
   }
   cfg.inferenceProvider = selected;
@@ -229,46 +329,50 @@ async function inferenceProvider(args) {
   console.log(dim(running ? 'Run ccgw restart to apply the change.' : 'Run ccgw start to start the gateway.'));
 }
 
-async function configureOpenAIKey() {
-  if (!interactive()) fail('Run ccgw provider key in an interactive terminal.');
-  const key = await prompt('Paste your OpenAI API key (hidden, Enter to save or Ctrl+C to cancel)', { secret: true });
+// Auto route: another source takes over while the chosen one fails. The running
+// gateway reads this by itself, no restart needed.
+async function autoRoute(args) {
+  const usage = `Usage: ccgw provider auto [status] [--json] | on | off | order ${SOURCES.slice(1, 3).join(',')}…`;
+  const [sub = 'status', list, ...more] = args.filter((a) => a !== '--json');
+  if (more.length || !['status', 'on', 'off', 'order'].includes(sub) || (list !== undefined) !== (sub === 'order')) fail(usage);
+  const cfg = readConfig();
+  if (sub === 'order') {
+    const order = list === 'none' ? [] : list.split(',').map((s) => s.trim()).filter(Boolean);
+    const wrong = order.find((id) => !SOURCES.includes(id));
+    if (wrong) fail(`Unknown source: ${wrong}. Use any of: ${SOURCES.join(', ')}`);
+    cfg.autoRouteOrder = [...new Set(order)];
+  }
+  if (sub === 'on') cfg.autoRoute = true;
+  if (sub === 'off') delete cfg.autoRoute;
+  if (sub !== 'status') writeConfig(cfg);
+  const others = standIns(cfg).map((id) => ({ id, ready: isReady(cfg, id) }));
+  const running = await health(cfg);
+  if (args.includes('--json')) return console.log(JSON.stringify({ on: !!cfg.autoRoute, chosen: cfg.inferenceProvider, standIns: others, now: running?.auto ?? null }));
+  console.log(`Auto route: ${cfg.autoRoute ? green('on') : 'off'}  ${dim(cfg.autoRoute ? 'when a source fails, the next one takes over' : '')}`);
+  console.log(`  ${inferenceLabel(cfg)} ${dim('(your choice)')}${others.map((o) => `\n  → ${providerLabel(o.id)}${o.ready ? '' : dim('  (not set up, skipped)')}`).join('')}`);
+  for (const [id, r] of Object.entries(running?.auto?.resting || {})) console.log(accent(`  ${providerLabel(id)} rests until ${new Date(r.until).toLocaleTimeString()} (${r.why})`));
+  if (running && cfg.autoRoute && !running.auto) console.log(dim('The running gateway is older: run ccgw restart to start using it.'));
+}
+
+async function configureApiKey(id) {
+  const { name, prefix, setting } = API_PROVIDERS[id];
+  if (!interactive()) fail(`Run ccgw provider key ${id} in an interactive terminal.`);
+  const key = await prompt(`Paste your ${name} API key (hidden, Enter to save or Ctrl+C to cancel)`, { secret: true });
   if (!key) return;
-  if (!/^sk-[A-Za-z0-9_-]+$/.test(key)) fail('Enter an OpenAI API key starting with sk-.');
+  if (!key.startsWith(prefix) || !/^sk-[A-Za-z0-9_-]+$/.test(key)) fail(`Enter an ${name} API key starting with ${prefix}.`);
 
   const cfg = readConfig();
   try {
-    saveOpenAIKey(key);
+    saveApiKey(id, key);
   } catch {
-    fail('Could not save the OpenAI API key.');
+    fail(`Could not save the ${name} API key.`);
   }
-  cfg.openAIKeySource = 'saved';
+  cfg[setting + 'KeySource'] = 'saved';
   writeConfig(cfg);
-  console.log(green('OpenAI API key saved.'));
-  if (cfg.inferenceProvider !== 'openai') {
-    console.log(dim('Select Switch to OpenAI in the menu, or run ccgw provider openai.'));
-  } else {
-    console.log(dim('Run ccgw restart to apply the key.'));
-  }
-}
-
-async function configureOpenAIModel() {
-  const cfg = readConfig();
-  const model = await prompt('OpenAI model ID', {
-    placeholder: `(current: ${cfg.openAIModel || OPENAI_DEFAULT_MODEL}, e.g. gpt-6.2-sol)`,
-  });
-  if (!model) return;
-  const aliases = Object.entries(OPENAI_ALIASES).map(([id, alias]) => ({ label: alias.name, value: id }));
-  const current = aliases.findIndex((alias) => alias.value === (cfg.openAIModelAlias || 'claude-sonnet-5'));
-  const alias = await select('Claude Desktop model slot', aliases, { initial: current });
-  if (!alias) return;
-
-  cfg.openAIModel = model;
-  cfg.openAIModelAlias = alias;
-  writeConfig(cfg);
-  console.log(green(`${OPENAI_ALIASES[alias].name} → ${model}`));
-  console.log(dim(cfg.inferenceProvider === 'openai'
-    ? 'Choose Restart to apply the model, or Start if the gateway is stopped.'
-    : 'Choose Switch to OpenAI to use this mapping.'));
+  console.log(green(`${name} API key saved.`));
+  console.log(dim(cfg.inferenceProvider === id
+    ? 'Run ccgw restart to apply the key.'
+    : `Select Switch to ${providerLabel(id)} in the menu, or run ccgw provider ${id}.`));
 }
 
 // ---------------------------------------------------------------- credential provider
@@ -381,6 +485,24 @@ function logs(args) {
   }, 500);
 }
 
+function usage(args) {
+  const days = Number(flag(args, '--days') ?? 30);
+  if (!(days > 0)) fail('Usage: ccgw usage [--days N] [--json]');
+  const rows = readUsage(Date.now() - days * 86_400_000).map((r) => ({ ...r, source: providerLabel(r.provider) }));
+  const report = { days, requests: rows.length, sources: sumBy(rows, 'source'), models: sumBy(rows, 'model') };
+  if (args.includes('--json')) return console.log(JSON.stringify(report));
+  if (!rows.length) return console.log(dim(`No requests in the last ${days} day(s).`));
+  const n = (x) => x.toLocaleString('en-US');
+  for (const [title, list] of [['Source', report.sources], ['Model', report.models]]) {
+    const w = Math.max(title.length, ...list.map((s) => s.name.length));
+    console.log(bold(`${title.padEnd(w)}  ${['requests', 'tokens in', 'from cache', 'tokens out'].map((h) => h.padStart(13)).join('')}`));
+    for (const s of list) {
+      console.log(`${s.name.padEnd(w)}  ${[s.requests, s.input + s.cacheWrite + s.cacheRead, s.cacheRead, s.output].map((x) => n(x).padStart(13)).join('')}${s.failed ? red(`  ${s.failed} failed`) : ''}`);
+    }
+    console.log('');
+  }
+}
+
 // Thrown instead of exiting so the interactive menu can report and carry on.
 class CliError extends Error {}
 function fail(msg) {
@@ -436,6 +558,18 @@ function profilePath() {
 
 // Merges the gateway settings into our profile and selects it. Other keys
 // (connectors, anything set in Desktop's settings UI) are kept.
+// Desktop encrypts the key in its profile once it has read it, so the file no
+// longer tells which key it holds. ccgw notes the end of the one it wrote.
+const APPLIED_FILE = path.join(HOME_DIR, 'desktop-applied.json');
+const keyMark = (cfg) => cfg.apiKey.slice(-6);
+function profileHasKey(prof, cfg) {
+  const stored = prof.inferenceGatewayApiKey || '';
+  if (stored === cfg.apiKey) return true;
+  if (!stored || stored.startsWith('sk-')) return false;
+  const noted = readJson(APPLIED_FILE, {}).keyMark;
+  return !noted || noted === keyMark(cfg); // applied before ccgw took notes: trust it
+}
+
 function writeProfile(extra = {}) {
   const cfg = readConfig();
   const file = profilePath();
@@ -451,6 +585,7 @@ function writeProfile(extra = {}) {
   const meta = readJson(META_FILE, { entries: [] });
   meta.appliedId = meta.entries.find((e) => e.name === PROFILE_NAME).id;
   writeJson(META_FILE, meta);
+  writeJson(APPLIED_FILE, { keyMark: keyMark(cfg) });
 }
 
 // ---------------------------------------------------------------- connectors
@@ -873,7 +1008,7 @@ async function openGateway() {
   const meta = readJson(META_FILE, { entries: [] });
   const applied = meta.entries?.find((e) => e.id === meta.appliedId);
   const prof = applied?.name === PROFILE_NAME ? readJson(path.join(LIB_DIR, `${applied.id}.json`), {}) : {};
-  const ready = getMode() === '3p' && prof.inferenceGatewayBaseUrl === baseUrl(cfg) && prof.inferenceGatewayApiKey === cfg.apiKey;
+  const ready = getMode() === '3p' && prof.inferenceGatewayBaseUrl === baseUrl(cfg) && profileHasKey(prof, cfg);
   if (!ready) return desktop(['gateway']);
   if (!(await openDesktop())) fail('could not start Claude Desktop');
   console.log(green('✓ gateway Claude Desktop open') + dim(`  (profile: ${PROFILE_NAME})`));
@@ -886,11 +1021,34 @@ async function openGateway() {
 const OFFICIAL_DIR = officialDir();
 const OFFICIAL_3P_CONFIG = path.join(`${OFFICIAL_DIR}-3p`, 'claude_desktop_config.json');
 
-// Desktop records the account it last signed in to; the token cache changes
-// on every sign-in, so a fresh one is told apart from the previous session.
-function officialSession() {
-  const conf = readJson(path.join(OFFICIAL_DIR, 'config.json'), {});
-  return conf.lastKnownAccountUuid ? `${conf.lastKnownAccountUuid}:${JSON.stringify(conf['oauth:tokenCacheV2'] ?? conf['oauth:tokenCache'] ?? '')}` : null;
+// Desktop keeps the account it last signed in to even after that session ran out.
+// While it runs, windowSizeWasSignedIn in its config follows the real state; once it
+// is closed, only the claude.ai cookie tells whether the session still holds.
+const officialConf = () => readJson(path.join(OFFICIAL_DIR, 'config.json'), {});
+const officialFlag = () => officialConf().windowSizeWasSignedIn; // undefined on older versions
+let cookieCheck = null; // kept a moment: each check copies the cookie file
+function officialSignedIn() {
+  if (!officialConf().lastKnownAccountUuid || officialFlag() === false) return false;
+  if (officialRunning()) return true;
+  if (!cookieCheck || Date.now() - cookieCheck.at > 3000) cookieCheck = { at: Date.now(), alive: officialCookieAlive(OFFICIAL_DIR) };
+  return cookieCheck.alive !== false;
+}
+
+// Resolves true once someone signs in. Desktop starts with the state of its last
+// run, so a "signed in" only counts after it has said otherwise.
+async function waitForSignIn(stopped, each = () => {}) {
+  const tokens = () => { const c = officialConf(); return JSON.stringify([c.lastKnownAccountUuid, c['oauth:tokenCacheV2'] ?? c['oauth:tokenCache']]); };
+  const before = tokens();
+  let wasOut = officialFlag() === false || !officialConf().lastKnownAccountUuid;
+  const deadline = Date.now() + 15 * 60_000;
+  while (!stopped() && Date.now() < deadline) {
+    each();
+    const flag = officialFlag();
+    if (flag === undefined ? officialConf().lastKnownAccountUuid && tokens() !== before : flag && wasOut) return true;
+    if (flag === false) wasOut = true;
+    await sleep(500);
+  }
+  return false;
 }
 
 // While a Windows sign-in holds the mode at "1p", a marker names the process
@@ -931,7 +1089,7 @@ async function official(args) {
     return;
   }
   if (sub === 'status') {
-    console.log(`Official Claude Desktop: ${officialRunning() ? green('● running') : '○ not running'}  ${officialSession() ? dim('(signed in)') : dim('(not signed in)')}`);
+    console.log(`Official Claude Desktop: ${officialRunning() ? green('● running') : '○ not running'}  ${officialSignedIn() ? dim('(signed in)') : dim('(not signed in)')}`);
     return;
   }
   if (sub !== 'open') fail(`unknown command: ccgw desktop official ${sub}`);
@@ -941,7 +1099,7 @@ async function official(args) {
     if (conf.deploymentMode !== '1p') writeJson(OFFICIAL_3P_CONFIG, { ...conf, deploymentMode: '1p' });
   }
 
-  const before = officialSession();
+  const before = officialSignedIn();
   let signIn = args.includes('--sign-in') || !before;
   // Already signed in: waiting for a new session would wait out the full
   // timeout (holding Windows' mode at "1p" all along) unless the user really
@@ -954,7 +1112,7 @@ async function official(args) {
     if (!signIn) console.log(dim('Already signed in, so it only opens. To switch accounts: sign out in its window, then ccgw desktop official --sign-in.'));
   }
   console.log(dim(officialRunning() ? 'Bringing the official Claude Desktop forward…' : 'Opening the official Claude Desktop…'));
-  if (!signIn || (officialRunning() && !args.includes('--sign-in'))) {
+  if (!signIn) {
     if (!(await startOfficial())) fail('could not start the official Claude Desktop');
     console.log(green('✓ official Claude Desktop open') + dim('  (claude.ai account, next to the gateway one)'));
     return;
@@ -982,14 +1140,10 @@ async function official(args) {
   let stop = false;
   const onInt = () => { stop = true; };
   process.once('SIGINT', onInt);
-  const deadline = Date.now() + 15 * 60_000;
-  while (!stop && Date.now() < deadline) {
-    const now = officialSession();
-    if (now && now !== before) break;
-    await sleep(1000);
-  }
+  // Desktop may rewrite the mode; the browser's link goes by what it says when it comes.
+  const keep1p = () => { if (holdMode && readJson(DESKTOP_3P_CONFIG, {}).deploymentMode !== '1p') setMode('1p'); };
+  const done = await waitForSignIn(() => stop, keep1p);
   process.removeListener('SIGINT', onInt);
-  const done = officialSession() && officialSession() !== before;
   await reopen();
   if (done) console.log(green('✓ official Claude Desktop signed in') + dim(gatewayWasUp ? '  — gateway Desktop reopened next to it' : ''));
   else console.log(dim(`Stopped waiting.${gatewayWasUp ? ' Gateway Desktop reopened.' : ''} Run \`ccgw desktop official --sign-in\` to try again.`));
@@ -1004,13 +1158,17 @@ async function desktop(args) {
     console.log(getMode() === '3p'
       ? `Claude Desktop: ${cyan('gateway')} mode${profile ? dim(`  (profile: ${profile})`) : ''}`
       : `Claude Desktop: ${cyan('login')} mode ${dim('(claude.ai account)')}`);
-    if (officialSupported && (officialRunning() || officialSession())) await official(['status']);
+    if (officialSupported && (officialRunning() || officialConf().lastKnownAccountUuid)) await official(['status']);
     return;
   }
   if (sub === 'official') return official(args.slice(1));
   if (sub === 'open') return openGateway();
   if (sub === 'both') return openBoth();
   if (sub === 'quit-both') return quitBoth();
+  if (sub === 'quit') {
+    console.log(await quitDesktop() ? green('✓ gateway Claude Desktop quit') : 'the gateway Claude Desktop is not running');
+    return;
+  }
   if (sub === 'login') {
     await withDesktopClosed(() => setMode('1p'));
     console.log(green('✓ Claude Desktop switched to login mode') + dim('  (your claude.ai session is kept)'));
@@ -1043,9 +1201,29 @@ function help() {
   ccgw info                    print the values to paste into Claude Desktop
   ccgw copy url|key            copy base URL or API key to the clipboard
   ccgw rotate-key              generate a new API key (restart required)
-  ccgw provider <status|key|claude|openai [--env-file PATH|--env] [--model ID] [--alias CLAUDE_ID]>
+  ccgw provider status|claude   show the provider or select Claude Code
+  ccgw provider auto on|off|status
+                               when the chosen provider fails (limit, credit, sign-in, outage), let the
+                               next one answer, and go back once it works again
+  ccgw provider auto order codex,anthropic…
+                               which providers may take over, in this order
+  ccgw provider codex          use the Codex CLI sign-in on this machine (ChatGPT plan)
+  ccgw provider key [openai|anthropic|deepseek]
+                               save an API key in a hidden prompt
+  ccgw provider anthropic [--env-file PATH|--env]
+                               use a Claude API key
+  ccgw provider deepseek [--env-file PATH|--env]
+                               use a DeepSeek API key
+  ccgw provider test [ID]      check that a provider's key or sign-in works
+  ccgw provider openai [--env-file PATH|--env] [--model ID] [--alias CLAUDE_ID] [--auto]
+  ccgw provider models [openai|deepseek|codex] [--json]
+                               list the provider's models
+  ccgw provider map [openai|deepseek|codex] CLAUDE_ID=MODEL…
+                               model behind a Claude model (empty MODEL = default)
                                select the inference provider (restart to apply)
   ccgw logs [-f]               show / follow the log
+  ccgw usage [--days N] [--json]
+                               tokens used per source and model (last 30 days)
   ccgw update [--check]        install the latest release (--check: only report)
 
   ccgw credential set --login "<cmd>" [--name X] [--status "<cmd>"] [--auto-login]
@@ -1059,6 +1237,7 @@ function help() {
   ccgw desktop [status]        show the current mode
   (switching never logs you out: each mode keeps its own session)
   ccgw desktop open            open the gateway Desktop (starts ccgw; restarts Desktop only if it needs switching)
+  ccgw desktop quit            quit the gateway Desktop (the gateway keeps running)
   ccgw desktop official        open a second, claude.ai-signed-in Desktop next to the gateway one
   ccgw desktop both            open the gateway Desktop and the official one side by side
   ccgw desktop quit-both       quit the gateway Desktop and the official one (the gateway keeps running)
@@ -1160,6 +1339,7 @@ async function run(cmd, args) {
     case 'copy': return copyValue(args[0]);
     case 'rotate-key': return rotateKey();
     case 'logs': return logs(args);
+    case 'usage': return usage(args);
     case 'desktop': return desktop(args);
     case 'connector': case 'connectors': return connector(args);
     case 'sync': return sync(args);
@@ -1209,8 +1389,8 @@ async function menu() {
         ['Inference', inferenceLabel(cfg)],
         ...(desktopSupported ? [
           ['Desktop', mode === 'gateway' ? `${accent('◆')} gateway mode` : `◇ login mode ${dim('(claude.ai account)')}`],
-          ...(officialSupported && (officialRunning() || officialSession())
-            ? [['Official', `${officialRunning() ? green('● running') : '○ closed'} ${dim(officialSession() ? '· claude.ai, signed in' : '· not signed in')}`]] : []),
+          ...(officialSupported && (officialRunning() || officialConf().lastKnownAccountUuid)
+            ? [['Official', `${officialRunning() ? green('● running') : '○ closed'} ${dim(officialSignedIn() ? '· claude.ai, signed in' : '· not signed in')}`]] : []),
           ['Connectors', names.length ? names.slice(0, 4).join(dim(', ')) + (names.length > 4 ? dim(` +${names.length - 4}`) : '') : dim('none')],
           ['Permissions', bypassAll() ? `${accent('bypassed')} ${dim('· tools run without asking')}` : `prompts on ${dim('· Desktop asks before each tool')}`],
         ] : []),
@@ -1224,14 +1404,18 @@ async function menu() {
         { label: 'Restart', value: 'restart', disabled: !up },
         { label: 'Connection info', value: 'info', hint: 'URL + key for Claude Desktop' },
         { label: 'Switch to Claude Code', value: 'provider-claude', disabled: cfg.inferenceProvider === 'claude' },
+        { label: 'Switch to Codex CLI', value: 'provider-codex', disabled: cfg.inferenceProvider === 'codex', hint: 'your ChatGPT plan' },
         { label: 'Switch to OpenAI', value: 'provider-openai', disabled: cfg.inferenceProvider === 'openai' },
+        { label: 'Switch to Anthropic API', value: 'provider-anthropic', disabled: cfg.inferenceProvider === 'anthropic' },
+        { label: 'Switch to DeepSeek', value: 'provider-deepseek', disabled: cfg.inferenceProvider === 'deepseek' },
+        { label: 'Enter or change Anthropic API key', value: 'provider-anthropic-key', hint: 'hidden input' },
         { label: 'Enter or change OpenAI API key', value: 'provider-key', hint: 'hidden input' },
-        { label: 'Set OpenAI model and Claude slot', value: 'provider-model' },
+        { label: 'Enter or change DeepSeek API key', value: 'provider-deepseek-key', hint: 'hidden input' },
         ...(desktopSupported ? [
           { section: 'Claude Desktop' },
           { label: 'Open gateway Desktop', value: 'open-gateway', hint: up ? inferenceLabel(cfg) : 'starts the gateway too' },
           ...(officialSupported ? [
-            { label: 'Open official Desktop', value: 'official', hint: officialSession() ? 'claude.ai, next to the gateway one' : 'sign in once with claude.ai' },
+            { label: 'Open official Desktop', value: 'official', hint: officialSignedIn() ? 'claude.ai, next to the gateway one' : 'sign in once with claude.ai' },
             { label: 'Open both', value: 'both', hint: 'gateway + claude.ai Desktop side by side' },
             { label: 'Quit both', value: 'quit-both', disabled: !desktopRunning() && !officialRunning(), hint: 'gateway + claude.ai Desktop · the gateway keeps running' },
           ] : []),
@@ -1270,9 +1454,13 @@ async function menu() {
           case 'restart': await stop({ quiet: true }); await start([]); break;
           case 'info': printInfo(cfg); break;
           case 'provider-claude': await inferenceProvider(['claude']); break;
+          case 'provider-codex': await inferenceProvider(['codex']); break;
           case 'provider-openai': await inferenceProvider(['openai']); break;
-          case 'provider-key': await configureOpenAIKey(); break;
-          case 'provider-model': await configureOpenAIModel(); break;
+          case 'provider-key': await configureApiKey('openai'); break;
+          case 'provider-anthropic': await inferenceProvider(['anthropic']); break;
+          case 'provider-anthropic-key': await configureApiKey('anthropic'); break;
+          case 'provider-deepseek': await inferenceProvider(['deepseek']); break;
+          case 'provider-deepseek-key': await configureApiKey('deepseek'); break;
           case 'open-gateway': await openGateway(); break;
           case 'official': await official([]); break;
           case 'both': await openBoth(); break;

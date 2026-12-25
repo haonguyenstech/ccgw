@@ -19,11 +19,22 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { HOME_DIR, readConfig } from './config.mjs';
 import { findClaude } from './platform.mjs';
-import { handleOpenAI, openAIModel } from './openai.mjs';
+import { isAnthropicRoute, proxyAnthropic, upstreamBody } from './anthropic.mjs';
+import { closeCodex, codexModels, codexSessions, codexWaitsFor, handleCodex, warmCodex } from './codex.mjs';
+import { blocks, classifyError, fingerprint, normalizeMessages, sha, splitTools, systemText, toolResultText } from './conversation.mjs';
+import { deepSeekModels, proxyDeepSeek } from './deepseek.mjs';
+import { can1m, ClaudeModels, toApi } from './models.mjs';
+import { handleOpenAI, openAIModels } from './openai.mjs';
+import { attempt, faultOf, messageOf, Router } from './route.mjs';
+import { meter, recordPassed } from './usage.mjs';
 import { provider, claudeToken, loginRunning, openLogin, timeLeft } from './credential.mjs';
 
 const cfg = readConfig();
 const useOpenAI = cfg.inferenceProvider === 'openai';
+const useAnthropic = cfg.inferenceProvider === 'anthropic';
+const useDeepSeek = cfg.inferenceProvider === 'deepseek';
+const useCodex = cfg.inferenceProvider === 'codex';
+const useClaudeCode = !useOpenAI && !useAnthropic && !useDeepSeek && !useCodex;
 const PORT = Number(process.env.CCGW_PORT || cfg.port);
 const HOST = process.env.CCGW_HOST || cfg.host;
 const API_KEY = cfg.apiKey;
@@ -38,20 +49,17 @@ fs.mkdirSync(WORK_DIR, { recursive: true });
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 // Resolved through the stable launcher path, so CLI self-updates are picked
 // up on the next spawn.
-const CLAUDE_PATH = useOpenAI ? null : findClaude(cfg.claudePath);
+let foundClaude;
+const claudePath = () => (foundClaude ??= findClaude(cfg.claudePath));
+const router = new Router(cfg.inferenceProvider);
 
 // Desktop runs its CLI with the picked id and no model catalog, so the CLI sizes
 // its context (and when to compact) from the id alone. With expose1m the 1M-capable
 // models are listed once, as "<id>[1m]"; supports_1m stays false because Desktop
 // would otherwise add a duplicate "1M context window" entry per model.
-const MODELS = useOpenAI ? [openAIModel(cfg)] : [
-  { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5', anthropic_family_tier: 'opus', is_family_default: true, can1m: true },
-  { id: 'claude-sonnet-5', display_name: 'Claude Sonnet 5', anthropic_family_tier: 'sonnet', is_family_default: true, can1m: true },
-  { id: 'claude-haiku-4-5-20251001', display_name: 'Claude Haiku 4.5', anthropic_family_tier: 'haiku', is_family_default: true },
-  { id: 'claude-fable-5-1', display_name: 'Claude Fable 5.1' },
-].map(({ can1m, ...m }) => (can1m && cfg.expose1m
-  ? { ...m, id: `${m.id}[1m]`, supports_1m: false, max_input_tokens: 1_000_000 }
-  : { ...m, supports_1m: false, max_input_tokens: 200_000 }));
+const claudeModels = new ClaudeModels({ options: () => ({ claudePath: claudePath(), cwd: WORK_DIR }), log: (...a) => log(...a) });
+const slotModels = useOpenAI ? openAIModels(cfg) : useDeepSeek ? deepSeekModels(cfg) : useCodex ? codexModels(cfg) : null;
+const listModels = async () => slotModels || (await claudeModels.list()).map((m) => toApi(m, cfg.expose1m));
 
 // The 1M variant arrives as a context-1m beta header or a "[1m]" model suffix;
 // the CLI takes it as the "[1m]" suffix.
@@ -59,12 +67,11 @@ function cliModel(req, headers) {
   const base = String(req.model || '').replace(/\[1m\]$/i, '');
   if (!base) return base;
   const wants1m = /\[1m\]$/i.test(req.model) || /context-1m/i.test(String(headers['anthropic-beta'] || ''))
-    || MODELS.some((m) => m.id === `${base}[1m]`); // conversations started before the [1m] ids
+    || (!slotModels && can1m(base)); // conversations started before the [1m] ids
   return wants1m && cfg.expose1m ? `${base}[1m]` : base;
 }
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
-const sha = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 16);
 
 // ---------------------------------------------------------------- helpers
 
@@ -85,50 +92,6 @@ function inputChannel() {
       }
     },
   };
-}
-
-// Claude Code clients put a per-client billing/version header in the first
-// system block. Our CLI adds its own; forwarding theirs makes the API judge
-// the request by the client's (possibly older) version.
-const BILLING_HEADER = /^x-anthropic-billing-header:.*$/gm;
-const systemText = (system) =>
-  (!system ? '' : typeof system === 'string' ? system : system.map((b) => b.text || '').join('\n\n'))
-    .replace(BILLING_HEADER, '').trim();
-
-const blocks = (content) => (typeof content === 'string' ? [{ type: 'text', text: content }] : content || []);
-
-// Claude Code (e.g. Cowork's agent) sends role:"system" messages in the middle
-// of `messages`. Fold each into the adjacent user message as a reminder block,
-// flagged so it doesn't affect the fingerprint (its text changes every call).
-function normalizeMessages(messages) {
-  const out = [];
-  for (const m of messages) {
-    if (m.role === 'system') {
-      const text = typeof m.content === 'string' ? m.content : blocks(m.content).map((b) => b.text || '').join('\n');
-      const block = { type: 'text', text: `<system-reminder>\n${text}\n</system-reminder>`, _sys: true };
-      const prev = out[out.length - 1];
-      if (prev?.role === 'user') prev.content = [...blocks(prev.content), block];
-      else out.push({ role: 'user', content: [block] });
-    } else out.push({ ...m, content: blocks(m.content) });
-  }
-  return out;
-}
-
-// A stable fingerprint of a conversation that survives the cosmetic changes a
-// client makes when echoing history back (thinking stripped, whitespace, etc).
-function fingerprint(messages) {
-  const norm = messages.map((m) => {
-    const parts = blocks(m.content).map((b) => {
-      if (b._sys) return '';
-      if (b.type === 'text') return 't:' + b.text.trim();
-      if (b.type === 'tool_use') return 'u:' + b.id;
-      if (b.type === 'tool_result') return 'r:' + b.tool_use_id;
-      if (b.type === 'image' || b.type === 'document') return b.type;
-      return '';
-    }).filter(Boolean);
-    return m.role + '|' + parts.join('\u0001');
-  });
-  return sha(norm.join('\u0002'));
 }
 
 // Images and documents a replayed history keeps as real blocks, newest first.
@@ -181,11 +144,6 @@ function transcript(messages) {
 const withHistory = (messages, note, content) =>
   [{ type: 'text', text: '<conversation_history>\n' }, ...transcript(messages), { type: 'text', text: `</conversation_history>\n\n${note}` }, ...content];
 
-function toolResultText(content) {
-  if (typeof content === 'string') return content;
-  return (content || []).map((b) => (b.type === 'text' ? b.text : `[${b.type}]`)).join('\n');
-}
-
 // Messages-API tool_result content -> MCP CallToolResult.
 function toMcpResult(block) {
   const content = [];
@@ -197,18 +155,6 @@ function toMcpResult(block) {
   }
   if (!content.length) content.push({ type: 'text', text: '' });
   return { content, isError: !!block.is_error };
-}
-
-// Only client-defined tools can be bridged; server tools (web_search, etc) are
-// provided by the CLI itself.
-function splitTools(tools = []) {
-  const client = [];
-  const server = [];
-  for (const t of tools) {
-    if (t.input_schema && (!t.type || t.type === 'custom')) client.push(t);
-    else server.push(t.type || t.name);
-  }
-  return { client, server };
 }
 
 function builtinToolsFor(serverTools) {
@@ -356,7 +302,7 @@ async function spawnWarm(system, builtins) {
   const t0 = Date.now();
   const warm = await startup({
     options: {
-      pathToClaudeCodeExecutable: CLAUDE_PATH,
+      pathToClaudeCodeExecutable: claudePath(),
       systemPrompt: system || 'You are Claude, a helpful AI assistant made by Anthropic.',
       tools: builtins,
       allowedTools: ['mcp__desktop', ...builtins],
@@ -367,7 +313,9 @@ async function spawnWarm(system, builtins) {
       persistSession: false,
       permissionMode: 'bypassPermissions',
       cwd: WORK_DIR,
-      env: { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: 'ccgw/1.0', MCP_TOOL_TIMEOUT: String(TOOL_TIMEOUT_MS) },
+      env: { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: 'ccgw/1.0', MCP_TOOL_TIMEOUT: String(TOOL_TIMEOUT_MS),
+        // With stand-ins waiting, the CLI's own long series of retries only costs time.
+        ...(router.on && { CLAUDE_CODE_MAX_RETRIES: '2' }) },
     },
   });
   log('warm process ready in', Date.now() - t0, 'ms');
@@ -408,28 +356,26 @@ async function newSession(system, builtins, oneShot) {
   if (seen.size > 100) seen.delete(seen.keys().next().value);
   if (!oneShot && count > 1) refillSpare(key, system, builtins); // replace the one we just took
   const s = new Session(key, w.warm, w.mcp, w.state);
+  s.busy = true; // its request is about to start; evict() must not take it
   s.start();
   sessions.set(s.id, s);
   evict();
   return s;
 }
 
+// A session that handed tool calls to Desktop is waiting, not idle: a parent
+// sits like that for as long as its subagents run, and closing it loses the
+// turn. Those go only past a much higher ceiling (calls Desktop gave up on).
 function evict() {
   const now = Date.now();
   for (const s of sessions.values()) if (!s.busy && now - s.lastUsed > SESSION_TTL_MS) s.close();
-  const idle = [...sessions.values()].filter((s) => !s.busy).sort((a, b) => a.lastUsed - b.lastUsed);
+  const oldest = (waiting) => [...sessions.values()].filter((s) => !s.busy && s.handed.size > 0 === waiting).sort((a, b) => a.lastUsed - b.lastUsed);
+  const idle = oldest(false);
   while (sessions.size > MAX_SESSIONS && idle.length) idle.shift().close();
+  const waiting = oldest(true);
+  while (sessions.size > MAX_SESSIONS * 4 && waiting.length) waiting.shift().close();
 }
 setInterval(evict, 60_000).unref();
-
-// Map CLI failures onto Messages-API error types so clients back off and retry
-// the ones that are transient.
-function classifyError(msg) {
-  if (/rate.?limit|usage limit|\b429\b/i.test(msg)) return [429, 'rate_limit_error'];
-  if (/overloaded|\b529\b/i.test(msg)) return [529, 'overloaded_error'];
-  if (/invalid_request|\b400\b/i.test(msg)) return [400, 'invalid_request_error'];
-  return [502, 'api_error'];
-}
 
 // ---------------------------------------------------------------- response sink
 
@@ -643,7 +589,7 @@ async function handleMessages(req, res) {
   if (!last || last.role !== 'user') return json(res, 400, errBody('invalid_request_error', 'last message must be a user message'));
 
   const system = systemText(req.system);
-  const { server: serverTools } = splitTools(req.tools);
+  const { server: serverTools, client: clientTools } = splitTools(req.tools);
   const builtins = builtinToolsFor(serverTools);
   const key = spareKey(sha(system), builtins);
   const lastBlocks = blocks(last.content);
@@ -678,10 +624,14 @@ async function handleMessages(req, res) {
 
   // Desktop's side requests (chat titles and the like) are one non-streamed
   // turn with no tools; their CLI process is closed as soon as they answer.
-  const oneShot = !req.stream && !(req.tools || []).length && !resume;
+  const sideRequest = !req.stream && !(req.tools || []).length && !resume;
+  // So is each web search: Desktop sends it as its own conversation, and
+  // subagents searching in parallel would otherwise fill every session slot.
+  const webRequest = !resume && messages.length === 1 && builtins.length > 0 && !clientTools.length;
+  const oneShot = sideRequest || webRequest;
   let fresh = false;
   if (!session) {
-    session = await newSession(system, builtins, oneShot);
+    session = await newSession(system, builtins, sideRequest);
     fresh = true;
   }
   session.busy = true;
@@ -726,12 +676,17 @@ async function handleMessages(req, res) {
     return;
   }
 
+  // Tool results for a session that is gone can't be delivered as such, so they
+  // go in as the end of the history (the prompt channel takes no tool_result).
   let content = toCliUserContent(last.content);
-  if (fresh && messages.length > 1)
-    content = withHistory(messages.slice(0, -1), "Continue the conversation above. The user's new message follows.", content);
-  else if (delta.length)
-    content = withHistory(delta, "These turns came after your last reply (it was cut off, so they include what the user saw of it). The user's new message follows.", content);
-  if (!content.length) content = toolResults.length ? transcript([last]) : [{ type: 'text', text: '(empty)' }];
+  const past = fresh ? messages.slice(0, -1) : delta;
+  if (toolResults.length)
+    content = withHistory([...past, { role: 'user', content: toolResults }], 'The tool results at the end of the conversation above have just come in. Carry on from them; do not repeat those calls.', content);
+  else if (fresh && past.length)
+    content = withHistory(past, "Continue the conversation above. The user's new message follows.", content);
+  else if (past.length)
+    content = withHistory(past, "These turns came after your last reply (it was cut off, so they include what the user saw of it). The user's new message follows.", content);
+  if (!content.length) content = [{ type: 'text', text: '(empty)' }];
   session.input.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null });
 }
 
@@ -740,7 +695,7 @@ async function handleMessages(req, res) {
 // With a credential provider configured, an expired Claude Code login gets a
 // clear error in Desktop, and (autoLogin) the provider's sign-in opens in a
 // terminal window shortly before it runs out — once per token.
-const CRED = useOpenAI ? null : provider(cfg);
+const CRED = provider(cfg);
 let tokenCache = { at: 0, token: null };
 let openedFor = null;
 let openedAt = 0;
@@ -751,7 +706,7 @@ function currentToken() {
 }
 
 function maybeOpenLogin(token, why) {
-  if (!CRED.autoLogin || openedFor === token.expiresAt || Date.now() - openedAt < 10 * 60_000) return false;
+  if (!useClaudeCode || !CRED.autoLogin || openedFor === token.expiresAt || Date.now() - openedAt < 10 * 60_000) return false;
   if (loginRunning(CRED)) return false;
   openedFor = token.expiresAt;
   openedAt = Date.now();
@@ -776,7 +731,7 @@ function credentialProblem() {
     : `Sign in again with ${CRED.name}: run \`ccgw credential login\` (or \`${CRED.login}\` in a terminal), then send the message again.`}`;
 }
 
-if (CRED) {
+if (CRED && useClaudeCode) {
   const t = claudeToken();
   log(`credential provider: ${CRED.name}${!t ? ' · no Claude Code login found' : t.expiresAt > Date.now() ? ` · login ${timeLeft(t.expiresAt)} left` : ' · login expired'}${CRED.autoLogin ? ' · auto sign-in on' : ''}`);
   setInterval(() => {
@@ -803,17 +758,79 @@ function authorized(req) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-async function readBody(req) {
+async function readRaw(req) {
   const chunks = [];
   for await (const c of req) chunks.push(c);
-  return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+  return Buffer.concat(chunks).toString('utf8');
+}
+const readBody = async (req) => JSON.parse((await readRaw(req)) || '{}');
+
+// How each source answers one /v1/messages request, with the settings of the moment.
+const ANSWER = {
+  claude(body, req, res) {
+    const expired = credentialProblem();
+    // Not 401: Desktop's CLI turns that into a generic "run /login" and drops the message.
+    if (expired) return json(res, 400, errBody('invalid_request_error', expired));
+    return handleMessages({ ...body, _cliModel: cliModel(body, req.headers) }, res);
+  },
+  codex: (body, _req, res, live) => handleCodex(body, res, live, log),
+  openai: (body, _req, res, live) => handleOpenAI(body, res, live),
+  deepseek: (body, req, res, live) => proxyDeepSeek(req, res, live, body),
+  anthropic: (body, req, res, live, { url, text }) => proxyAnthropic(req, res, live, '/v1/messages', url.search, undefined, text ?? upstreamBody(JSON.stringify(body)).text),
+};
+
+const countTokens = (res, { system = '', messages = [], tools = [] }) =>
+  json(res, 200, { input_tokens: Math.ceil(JSON.stringify([system, messages, tools]).length / 3.5) });
+
+function replay(res, { status, headers, body }, more = '') {
+  let text = body;
+  if (more) { try { const e = JSON.parse(body); e.error.message += more; text = JSON.stringify(e); } catch {} }
+  res.writeHead(status, { 'content-type': 'application/json', ...headers });
+  res.end(text);
+}
+
+/** Answers with the chosen source or, with auto route on, the first one able to. */
+async function answer(req, res, body, how) {
+  const live = router.config();
+  const learn = (row) => {
+    // A reply that broke off says it too, though too late for this request.
+    const why = row.error && row.status !== 499 && faultOf(row.status === 200 ? 0 : row.status, row.error);
+    if (why) router.rest(row.provider, why);
+    else if (row.status === 200 && !row.error) router.worked(row.provider);
+  };
+  meter(res, { provider: router.chosen, model: body?.model, log, done: learn });
+  // A body that cannot be read is for the API to explain.
+  if (!live.autoRoute || !body) return ANSWER[router.chosen](body, req, res, live, how);
+
+  const results = (body.messages?.at?.(-1)?.content || []).filter?.((b) => b.type === 'tool_result').map((b) => b.tool_use_id) || [];
+  const holder = !results.length ? null : codexWaitsFor(results) ? 'codex'
+    : [...sessions.values()].some((s) => !s.dead && results.some((id) => s.handed.has(id))) ? 'claude' : null;
+  const order = router.order(holder);
+  const tried = [];
+  for (const [i, id] of order.entries()) {
+    const at = Date.now();
+    Object.assign(res, { usageProvider: id, usageSince: at, usageModel: undefined, usageSpent: undefined });
+    const failed = await attempt(res, () => ANSWER[id](body, req, res, live, how));
+    if (!failed || res.destroyed) return;
+    const message = messageOf(failed.body), why = faultOf(failed.status, message);
+    // What the first source calls a bad request is one. A stand-in may just not take it.
+    if (!why && !tried.length) return replay(res, failed);
+    if (why) router.rest(id, why, failed.headers['retry-after']);
+    tried.push({ id, failed, message });
+    const next = order[i + 1];
+    if (next) recordPassed({ at, provider: id, model: res.usageModel || body.model, status: failed.status, error: message || `HTTP ${failed.status}`, next }, log);
+  }
+  // Nobody could: the first answer is about the source the user chose.
+  const [first, ...others] = tried;
+  res.usageProvider = first.id;
+  replay(res, first.failed, others.length ? ` (ccgw also tried ${others.map((t) => `${t.id}: ${t.message.slice(0, 120)}`).join('; ')})` : '');
 }
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname.replace(/\/+$/, '') || '/';
   try {
-    if (p === '/' || p === '/health') return json(res, 200, { ok: true, name: 'ccgw', version: VERSION, provider: cfg.inferenceProvider, sessions: sessions.size, warm: spares.size });
+    if (p === '/' || p === '/health') return json(res, 200, { ok: true, name: 'ccgw', version: VERSION, provider: cfg.inferenceProvider, sessions: sessions.size + codexSessions(), warm: spares.size, counts: true, auto: router.state() });
     if (!authorized(req)) return json(res, 401, errBody('authentication_error', 'invalid api key'));
 
     if (req.method === 'POST' && p === '/admin/shutdown') {
@@ -821,26 +838,33 @@ const server = http.createServer(async (req, res) => {
       return shutdown();
     }
 
-    if (req.method === 'GET' && p === '/v1/models')
-      return json(res, 200, { data: MODELS.map((m) => ({ type: 'model', created_at: '2026-01-01T00:00:00Z', ...m })), has_more: false, first_id: MODELS[0].id, last_id: MODELS.at(-1).id });
+    if (useAnthropic) {
+      if (!isAnthropicRoute(req.method, p)) return json(res, 404, errBody('not_found_error', 'This endpoint is unavailable in Anthropic API mode.'));
+      const sent = req.method === 'POST' ? upstreamBody(await readRaw(req)) : undefined;
+      if (p === '/v1/messages') return await answer(req, res, sent.body, { url, text: sent.text });
+      const live = router.config();
+      if (!live.autoRoute) return await proxyAnthropic(req, res, live, p, url.search, undefined, sent?.text);
+      // The chat can go on elsewhere; Desktop must not lose its model list meanwhile.
+      const failed = await attempt(res, () => proxyAnthropic(req, res, live, p, url.search, undefined, sent?.text));
+      if (!failed) return;
+      if (!faultOf(failed.status, messageOf(failed.body))) return replay(res, failed);
+      if (sent) return countTokens(res, sent.body || {});
+    }
+    if (req.method === 'GET' && p === '/v1/models') {
+      const models = await listModels();
+      return json(res, 200, { data: models.map((m) => ({ type: 'model', created_at: '2026-01-01T00:00:00Z', ...m })), has_more: false, first_id: models[0].id, last_id: models.at(-1).id });
+    }
     if (req.method === 'GET' && p.startsWith('/v1/models/')) {
       const id = decodeURIComponent(p.slice('/v1/models/'.length));
-      const m = MODELS.find((x) => x.id === id || x.id === `${id}[1m]`);
+      // Older chats can still name a model that is no longer listed.
+      const m = [...await listModels(), ...(slotModels ? [] : claudeModels.all.map((x) => toApi(x, cfg.expose1m)))].find((x) => x.id === id || x.id === `${id}[1m]`);
       return m ? json(res, 200, { type: 'model', ...m }) : json(res, 404, errBody('not_found_error', 'model not found'));
     }
     if (req.method === 'POST' && p === '/v1/messages/count_tokens') {
-      const body = await readBody(req);
-      const chars = JSON.stringify([body.system || '', body.messages || [], body.tools || []]).length;
-      return json(res, 200, { input_tokens: Math.ceil(chars / 3.5) });
+      return countTokens(res, await readBody(req));
     }
     if (req.method === 'POST' && p === '/v1/messages') {
-      const body = await readBody(req);
-      if (useOpenAI) return await handleOpenAI(body, res, cfg);
-      const expired = credentialProblem();
-      // Not 401: Desktop's CLI turns that into a generic "run /login" and drops the message.
-      if (expired) return json(res, 400, errBody('invalid_request_error', expired));
-      body._cliModel = cliModel(body, req.headers);
-      return await handleMessages(body, res);
+      return await answer(req, res, await readBody(req), { url });
     }
 
     log('unhandled', req.method, req.url);
@@ -855,9 +879,11 @@ server.requestTimeout = 0;
 server.headersTimeout = 60_000;
 
 server.listen(PORT, HOST, () => {
-  const backend = useOpenAI ? openAIModel(cfg).display_name : `claude: ${CLAUDE_PATH || 'bundled'}`;
-  log(`ccgw v${VERSION} listening on http://${HOST}:${PORT} (${backend})`);
-  if (useOpenAI) return;
+  const backend = useAnthropic ? 'Anthropic API' : useOpenAI ? 'OpenAI' : useDeepSeek ? 'DeepSeek' : useCodex ? 'Codex CLI' : `claude: ${claudePath() || 'bundled'}`;
+  log(`ccgw v${VERSION} listening on http://${HOST}:${PORT} (${backend})${router.on ? ' · auto route on' : ''}`);
+  if (useCodex) warmCodex(cfg, log);
+  if (!useClaudeCode) return;
+  claudeModels.refresh();
   // warm one generic process up front, and keep one warm after it is used
   seen.set(spareKey(sha(''), []), 1);
   refillSpare(spareKey(sha(''), []), '', []);
@@ -877,6 +903,7 @@ function shutdown() {
   if (stopping) return;
   stopping = true;
   log('shutting down');
+  closeCodex();
   for (const s of sessions.values()) s.close();
   for (const p of spares.values()) p.then((s) => s?.warm.close());
   server.close();

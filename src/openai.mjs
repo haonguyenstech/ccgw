@@ -1,55 +1,92 @@
-import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import path from 'node:path';
-import { HOME_DIR } from './config.mjs';
+import { readApiKey } from './api-key.mjs';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 
-export const OPENAI_DEFAULT_MODEL = 'gpt-5.4-mini';
-const KEY_FILE = path.join(HOME_DIR, 'openai.key');
+const DEFAULT_ALIAS = 'claude-sonnet-5';
 export const OPENAI_ALIASES = Object.freeze({
-  'claude-sonnet-5': { tier: 'sonnet', name: 'Sonnet 5' },
-  'claude-opus-5-5': { tier: 'opus', name: 'Opus 5.5' },
+  'claude-opus-5-5': { tier: 'opus', name: 'Opus 5.5', model: 'gpt-6.2-sol' },
+  'claude-sonnet-5': { tier: 'sonnet', name: 'Sonnet 5', model: 'gpt-6.1-terra' },
+  'claude-haiku-4-5-20251001': { tier: 'haiku', name: 'Haiku 4.5', model: 'gpt-5.4-mini' },
 });
 
-export function saveOpenAIKey(key) {
-  fs.mkdirSync(HOME_DIR, { recursive: true, mode: 0o700 });
-  const tempFile = path.join(HOME_DIR, `openai-${randomUUID()}.tmp`);
-  try {
-    fs.writeFileSync(tempFile, key + '\n', { mode: 0o600, flag: 'wx' });
-    fs.renameSync(tempFile, KEY_FILE);
-  } finally {
-    fs.rmSync(tempFile, { force: true });
-  }
+function configuredAlias(cfg) {
+  return Object.hasOwn(OPENAI_ALIASES, cfg.openAIModelAlias) ? cfg.openAIModelAlias : DEFAULT_ALIAS;
 }
 
-// Desktop and the Claude Code client use the Claude-family ID to size context
-// and select the default model. The configured GPT model handles every request.
-export function openAIModel(cfg) {
-  const id = Object.hasOwn(OPENAI_ALIASES, cfg.openAIModelAlias) ? cfg.openAIModelAlias : 'claude-sonnet-5';
-  const alias = OPENAI_ALIASES[id];
-  const model = cfg.openAIModel || OPENAI_DEFAULT_MODEL;
-  return {
+function modelForAlias(cfg, id) {
+  return cfg.openAIModelMap?.[id]
+    || (id === configuredAlias(cfg) && cfg.openAIModel)
+    || OPENAI_ALIASES[id].model;
+}
+
+// Sets the OpenAI model behind one Claude slot; an empty model restores the default.
+// The older single --model/--alias override becomes a map entry on the way.
+export function mapOpenAIModel(cfg, id, model) {
+  const map = { ...cfg.openAIModelMap };
+  if (cfg.openAIModel) map[configuredAlias(cfg)] ??= cfg.openAIModel;
+  delete cfg.openAIModel;
+  delete cfg.openAIModelAlias;
+  if (model && model !== OPENAI_ALIASES[id].model) map[id] = model;
+  else delete map[id];
+  if (Object.keys(map).length) cfg.openAIModelMap = map;
+  else delete cfg.openAIModelMap;
+}
+
+export const openAISlots = (cfg) => Object.entries(OPENAI_ALIASES).map(([id, { name, tier, model }]) => ({
+  id, name, tier, default: model, model: modelForAlias(cfg, id),
+}));
+
+// The account's models that can stand in for a Claude model, newest first: text
+// chat only (pro and codex models do not take the requests ccgw sends), and no
+// dated snapshot when the model it belongs to is listed too.
+export function chatModels(ids) {
+  const usable = ids.filter((id) => /^(?:gpt-\d|o\d|chat-|ft:gpt)/.test(id)
+    && !/audio|realtime|transcribe|tts|image|search|instruct|codex|-pro(?:-|$)/.test(id));
+  return usable
+    .filter((id) => !usable.includes(id.replace(/-\d{4}-\d{2}-\d{2}$/, '')) || !/-\d{4}-\d{2}-\d{2}$/.test(id))
+    .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+}
+
+export async function listOpenAIModels(cfg) {
+  let key;
+  try { key = readOpenAIKey(cfg); } catch {}
+  if (!key) throw new Error('No OpenAI API key is configured');
+  let response;
+  try {
+    response = await fetch('https://api.openai.com/v1/models', {
+      redirect: 'error', signal: AbortSignal.timeout(15_000), headers: { authorization: `Bearer ${key}` },
+    });
+  } catch { throw new Error('Could not reach OpenAI'); }
+  if (!response.ok) throw new Error(`OpenAI returned HTTP ${response.status}`);
+  return chatModels((await response.json()).data.map((model) => model.id));
+}
+
+function requestedAlias(cfg, model) {
+  if (!model) return configuredAlias(cfg);
+  if (Object.hasOwn(OPENAI_ALIASES, model)) return model;
+  // Existing Desktop chats can carry older or dated model IDs.
+  return Object.keys(OPENAI_ALIASES).find((id) => {
+    const { tier } = OPENAI_ALIASES[id];
+    return model === tier || model.startsWith(`claude-${tier}-`);
+  }) || DEFAULT_ALIAS;
+}
+
+export function openAIModels(cfg) {
+  return Object.entries(OPENAI_ALIASES).map(([id, { tier, name }]) => ({
     id,
-    display_name: id === 'claude-sonnet-5' ? `OpenAI · ${model}` : `${alias.name} · OpenAI ${model}`,
-    anthropic_family_tier: alias.tier,
+    display_name: `${name} · OpenAI ${modelForAlias(cfg, id)}`,
+    anthropic_family_tier: tier,
     is_family_default: true,
     supports_1m: false,
     max_input_tokens: 200_000,
-  };
+  }));
 }
 
-export function readOpenAIKey(cfg) {
-  if (cfg.openAIKeySource === 'saved') return fs.readFileSync(KEY_FILE, 'utf8').trim();
-  if (cfg.openAIEnvFile) {
-    const env = fs.readFileSync(cfg.openAIEnvFile, 'utf8');
-    const entry = env.match(/^[ \t]*(?:export[ \t]+)?OPENAI_API_KEY[ \t]*=[ \t]*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s#]*))/m);
-    return (entry?.[1] ?? entry?.[2] ?? entry?.[3] ?? '').trim();
-  }
-  return process.env.OPENAI_API_KEY?.trim() || '';
-}
+export const readOpenAIKey = (cfg) =>
+  readApiKey('openai', 'OPENAI_API_KEY', cfg.openAIKeySource, cfg.openAIEnvFile);
 
-class InputError extends Error {}
+export class InputError extends Error {}
 
 function blocks(content) {
   if (typeof content === 'string') return [{ type: 'text', text: content }];
@@ -195,7 +232,7 @@ function responsesRequest(payload) {
 }
 
 function responseUsage(usage) {
-  return { prompt_tokens: usage?.input_tokens, completion_tokens: usage?.output_tokens };
+  return { prompt_tokens: usage?.input_tokens, completion_tokens: usage?.output_tokens, prompt_tokens_details: usage?.input_tokens_details };
 }
 
 function responseResult(response) {
@@ -219,26 +256,31 @@ function responseResult(response) {
   };
 }
 
-const usageOf = (usage) => ({
-  input_tokens: usage?.prompt_tokens ?? 0,
-  output_tokens: usage?.completion_tokens ?? 0,
-});
+// OpenAI counts cached tokens inside the prompt, Anthropic next to it.
+function usageOf(usage) {
+  const cached = usage?.prompt_tokens_details?.cached_tokens ?? 0;
+  return {
+    input_tokens: (usage?.prompt_tokens ?? 0) - cached,
+    output_tokens: usage?.completion_tokens ?? 0,
+    ...(cached && { cache_read_input_tokens: cached }),
+  };
+}
 const stopReason = (reason) => ({
   stop: 'end_turn', length: 'max_tokens', tool_calls: 'tool_use', content_filter: 'refusal',
 }[reason] ?? 'end_turn');
-const messageFor = (body, cfg) => ({
+export const messageFor = (body, cfg) => ({
   id: `msg_${randomUUID().replaceAll('-', '')}`, type: 'message', role: 'assistant',
-  model: body.model || openAIModel(cfg).id, content: [], stop_reason: null, stop_sequence: null,
+  model: body.model || configuredAlias(cfg), content: [], stop_reason: null, stop_sequence: null,
 });
 const toolBlock = (call) => ({
   type: 'tool_use', id: call.id, name: call.function.name, input: JSON.parse(call.function.arguments || '{}'),
 });
 
-const sendJSON = (res, status, value) => {
+export const sendJSON = (res, status, value) => {
   res.writeHead(status, { 'content-type': 'application/json' });
   res.end(JSON.stringify(value));
 };
-const errorBody = (type, message) => ({ type: 'error', error: { type, message } });
+export const errorBody = (type, message) => ({ type: 'error', error: { type, message } });
 
 async function* dataEvents(stream) {
   const lines = createInterface({ input: Readable.fromWeb(stream), crlfDelay: Infinity });
@@ -281,7 +323,8 @@ async function* responseChunks(stream) {
   throw new Error('OpenAI stream disconnected before completion');
 }
 
-async function streamCompletion(chunks, res, message) {
+// `keepAlive` sends pings while a slow source thinks, so the client does not give up.
+export async function streamCompletion(chunks, res, message, { name = 'OpenAI', keepAlive = false } = {}) {
   const emit = (type, value) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...value })}\n\n`);
   const tools = new Map();
   let usage = usageOf();
@@ -296,6 +339,7 @@ async function streamCompletion(chunks, res, message) {
     emit('message_start', { message: { ...message, usage: usageOf() } });
   };
 
+  const ping = keepAlive && setInterval(() => { start(); emit('ping', {}); }, 10_000);
   try {
     for await (const chunk of chunks) {
       if (chunk.error) throw new Error('OpenAI reported a stream error');
@@ -336,10 +380,22 @@ async function streamCompletion(chunks, res, message) {
   } catch (error) {
     if (!started) throw error;
     if (!res.destroyed) {
-      emit('error', { error: { type: 'api_error', message: 'OpenAI stream ended unexpectedly' } });
+      emit('error', { error: { type: 'api_error', message: error.public ? error.message : `${name} stream ended unexpectedly` } });
       res.end();
     }
+  } finally {
+    clearInterval(ping);
   }
+}
+
+/** The same reply as one message, for a request that does not stream. */
+export function fillMessage(message, completion) {
+  const choice = completion.choices[0];
+  const text = choice.message.content || choice.message.refusal;
+  if (text) message.content.push({ type: 'text', text });
+  message.content.push(...(choice.message.tool_calls || []).map(toolBlock));
+  message.stop_reason = stopReason(choice.finish_reason);
+  return { ...message, usage: usageOf(completion.usage) };
 }
 
 export async function handleOpenAI(body, res, cfg) {
@@ -353,11 +409,12 @@ export async function handleOpenAI(body, res, cfg) {
   const abort = () => controller.abort();
   res.once('close', abort);
   try {
-    const payload = completionRequest(body, cfg.openAIModel || OPENAI_DEFAULT_MODEL);
-    // GPT-6.2 Sol requires Responses for function calling. Keep text-only
+    const payload = completionRequest(body, modelForAlias(cfg, requestedAlias(cfg, body.model)));
+    // GPT-6 models (Sol, Terra, Astra…) use Responses for function calling. Keep text-only
     // requests on Chat Completions, including Desktop's connection probe.
+    res.usageModel = payload.model;
     const hasTools = payload.tools || payload.messages.some((message) => message.tool_calls || message.role === 'tool');
-    const useResponses = hasTools && /^gpt-6\.2-sol(?:$|-)/.test(payload.model);
+    const useResponses = hasTools && /^gpt-6(?:[.-]|$)/.test(payload.model);
     const endpoint = useResponses ? 'responses' : 'chat/completions';
     const upstream = await fetch(`https://api.openai.com/v1/${endpoint}`, {
       method: 'POST', redirect: 'error', signal: controller.signal,
@@ -380,12 +437,7 @@ export async function handleOpenAI(body, res, cfg) {
     }
     const result = await upstream.json();
     const completion = useResponses ? responseResult(result) : result;
-    const choice = completion.choices[0];
-    const text = choice.message.content || choice.message.refusal;
-    if (text) message.content.push({ type: 'text', text });
-    message.content.push(...(choice.message.tool_calls || []).map(toolBlock));
-    message.stop_reason = stopReason(choice.finish_reason);
-    return sendJSON(res, 200, { ...message, usage: usageOf(completion.usage) });
+    return sendJSON(res, 200, fillMessage(message, completion));
   } catch (error) {
     if (res.destroyed) return;
     if (error instanceof InputError) return sendJSON(res, 400, errorBody('invalid_request_error', error.message));

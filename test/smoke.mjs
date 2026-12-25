@@ -28,6 +28,7 @@ const loginLog = path.join(home, 'logins.log');
 const writeToken = (expiresAt) => fs.writeFileSync(credFile, JSON.stringify({ claudeAiOauth: { expiresAt } }));
 writeToken(Date.now() + 5 * 3_600_000);
 const env = { ...process.env, CCGW_CLAUDE_CREDENTIALS: credFile, CCGW_LOGIN_LOG: loginLog, CCGW_UPDATE_URL: releasesUrl, CCGW_HOME: home, CCGW_DESKTOP_DIR: desktopDir, CCGW_SKIP_AUTH_CHECK: '1', CCGW_NO_CLIPBOARD: '1', NO_COLOR: '1' };
+process.env.CCGW_HOME = home; // modules imported below must not touch the real ~/.ccgw
 fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ port, apiKey: 'sk-ccgw-smoke' }));
 
 const ccgw = (...args) => execFileSync(process.execPath, [path.join(root, 'bin/ccgw.mjs'), ...args], { env, encoding: 'utf8', timeout: 60_000 });
@@ -53,6 +54,17 @@ try {
   check('/v1/models no key -> 401', (await fetch(base + '/v1/models')).status === 401);
   const models = await (await fetch(base + '/v1/models', { headers: auth })).json();
   check('/v1/models', models.data?.length >= 3, models.data?.map((m) => m.id).join(','));
+  {
+    const { ClaudeModels, offered, parseModels, toApi } = await import('../src/models.mjs');
+    const info = (value, displayName, rest) => ({ value, resolvedModel: value, displayName, ...rest });
+    const answer = [info('default', 'Default', { resolvedModel: 'claude-opus-9-1' }), info('opus', 'Opus 9.1', { resolvedModel: 'claude-opus-9-1' }),
+      info('haiku', 'Haiku 9', { resolvedModel: 'claude-haiku-9' }), info('claude-opus-9', 'Opus 9', { overflow: true }), info('claude-opus-8', 'Opus 8', { overflow: true })];
+    const api = offered(parseModels(answer)).map((m) => toApi(m, true));
+    check('models come from Claude Code: current first, then the previous version', api.map((m) => m.id).join() === 'claude-opus-9-1[1m],claude-haiku-9[1m],claude-opus-9[1m]'
+      && api[0].display_name === 'Claude Opus 9.1' && api[0].is_family_default && !api[2].is_family_default, api.map((m) => m.id).join());
+    const broken = new ClaudeModels({ options: () => ({}), log() {}, ask: async () => { throw new Error('old CLI'); } });
+    check('without an answer the built-in models are listed', (await broken.list()).some((m) => m.id === 'claude-opus-5-6'));
+  }
   const xkey = await fetch(base + '/v1/models', { headers: { 'x-api-key': 'sk-ccgw-smoke' } });
   check('x-api-key auth', xkey.status === 200);
   const bad = await fetch(base + '/v1/messages', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: '{"messages":[]}' });
@@ -67,6 +79,18 @@ try {
     check('desktop status', ccgw('desktop', 'status').includes('Claude Desktop:'));
     check('desktop open switches to gateway when needed', ccgw('desktop', 'open').includes('switched to gateway mode'));
     check('desktop open without a restart once on the profile', ccgw('desktop', 'open').includes('gateway Claude Desktop open'));
+    {
+      // Desktop encrypts the key in its profile after reading it.
+      const lib = path.join(desktopDir, 'configLibrary');
+      const file = path.join(lib, `${JSON.parse(fs.readFileSync(path.join(lib, '_meta.json'), 'utf8')).appliedId}.json`);
+      const seal = () => fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), inferenceGatewayApiKey: 'AAAA:djEwc2VhbGVk' }));
+      const note = path.join(home, 'desktop-applied.json'), noted = fs.readFileSync(note, 'utf8');
+      seal();
+      check('desktop open without a restart after Desktop encrypted the key', ccgw('desktop', 'open').includes('gateway Claude Desktop open'));
+      check('only the end of the key is noted', !noted.includes('sk-ccgw') && JSON.parse(noted).keyMark.length === 6);
+      fs.writeFileSync(note, '{"keyMark":"older1"}');
+      check('desktop open applies the profile again after a key change', ccgw('desktop', 'open').includes('switched to gateway mode') && fs.readFileSync(note, 'utf8') === noted);
+    }
     if (process.platform === 'darwin') {
       // The official instance keeps its session: only deploymentMode is set.
       const off = path.join(desktopDir, 'official', 'Claude-Official');
@@ -94,6 +118,41 @@ try {
       check('desktop both opens the gateway and the official Desktop', both.includes('gateway Claude Desktop open') && both.includes('official Claude Desktop open'), both.split('\n').filter(Boolean).join(' | '));
       check('desktop quit-both with neither running', ccgw('desktop', 'quit-both').includes('neither Claude Desktop is running'));
       check('sync --to-official points at handoff', (() => { try { ccgw('sync', '--to-official'); return false; } catch (e) { return String(e.stderr).includes('ccgw handoff'); } })());
+    }
+    {
+      // The session ran out: Desktop still remembers the account. ccgw must see that,
+      // and wait for a real sign-in, or the browser's answer goes to the gateway Desktop.
+      const off = path.join(desktopDir, 'official', 'Claude-Official');
+      const conf = (c) => fs.writeFileSync(path.join(off, 'config.json'), JSON.stringify({ lastKnownAccountUuid: 'acct', 'oauth:tokenCacheV2': 'tok', ...c }));
+      const says = (t) => ccgw('desktop', 'official', 'status').includes(t);
+      conf({ windowSizeWasSignedIn: true });
+      check('official: signed in as Desktop says', says('(signed in)'));
+      const sqlite = process.getBuiltinModule?.('node:sqlite');
+      if (sqlite) {
+        const jar = (days) => {
+          fs.rmSync(path.join(off, 'Cookies'), { force: true });
+          const db = new sqlite.DatabaseSync(path.join(off, 'Cookies'));
+          db.exec('create table cookies (host_key text, name text, expires_utc integer)');
+          db.prepare('insert into cookies values (?, ?, ?)').run('.claude.ai', 'sessionKey', BigInt(Date.now() + days * 86_400_000 + 11_644_473_600_000) * 1000n);
+          db.close();
+        };
+        jar(1);
+        check('official: a live session cookie counts', says('(signed in)'));
+        jar(-3);
+        check('official: an expired session does not', says('not signed in'));
+        fs.rmSync(path.join(off, 'Cookies'));
+      }
+      conf({ windowSizeWasSignedIn: false });
+      check('official: signed out as Desktop says', says('not signed in'));
+      let ended = false;
+      const waiting = ccgwAsync('desktop', 'official').then((r) => { ended = true; return r.stdout; });
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      await pause(2500);
+      conf({ windowSizeWasSignedIn: false, 'oauth:tokenCacheV2': 'changed at startup' });
+      await pause(1500);
+      const early = ended;
+      conf({ windowSizeWasSignedIn: true });
+      check('opening while signed out waits for a real sign-in', (await waiting).includes('signed in') && !early);
     }
     if (process.platform === 'win32') {
       // A Windows sign-in cut off while it held the mode at "1p" (its process
@@ -362,7 +421,30 @@ try {
     const h = await (await fetchAfterRestart(base + '/health')).json();
     check('OpenAI provider starts without warming Claude Code', h.provider === 'openai' && h.warm === 0);
     const models = await (await fetchAfterRestart(base + '/v1/models', { headers: auth })).json();
-    check('OpenAI provider advertises the selected model', models.data.length === 1 && models.data[0].id === 'claude-opus-5-5' && models.data[0].display_name.includes('gpt-smoke'));
+    check('OpenAI advertises each Claude slot and preserves its configured override',
+      models.data.length === 3
+      && models.data.find((m) => m.id === 'claude-opus-5-5')?.display_name.includes('gpt-smoke')
+      && models.data.find((m) => m.id === 'claude-sonnet-5')?.display_name.includes('gpt-6.1-terra')
+      && models.data.find((m) => m.id === 'claude-haiku-4-5-20251001')?.display_name.includes('gpt-5.4-mini'));
+    ccgw('provider', 'claude');
+    ccgw('provider', 'map', 'claude-sonnet-5=gpt-map', 'claude-haiku-4-5-20251001=gpt-5.4-mini');
+    const savedConfig = () => JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'));
+    const mapped = savedConfig();
+    check('OpenAI map sets slots one by one and keeps the older override',
+      JSON.stringify(mapped.openAIModelMap) === '{"claude-opus-5-5":"gpt-smoke","claude-sonnet-5":"gpt-map"}' && !mapped.openAIModel);
+    check('OpenAI map leaves the provider in use alone', mapped.inferenceProvider === 'claude');
+    const { chatModels, openAISlots } = await import('../src/openai.mjs');
+    check('OpenAI slots resolve mapped and default models', openAISlots(mapped).map((s) => s.model).join() === 'gpt-smoke,gpt-map,gpt-5.4-mini');
+    ccgw('provider', 'map', 'claude-sonnet-5=');
+    check('OpenAI map with no model restores that default', JSON.stringify(savedConfig().openAIModelMap) === '{"claude-opus-5-5":"gpt-smoke"}');
+    let badMap = '';
+    try { ccgw('provider', 'map', 'claude-nope=gpt-x'); } catch (e) { badMap = String(e.stderr) + e.stdout; }
+    check('OpenAI map rejects unknown slots', badMap.includes('claude-opus-5-5'));
+    ccgw('provider', 'openai', '--auto');
+    check('OpenAI --auto clears the map', !savedConfig().openAIModelMap);
+    check('OpenAI model list keeps chat models, newest first, without duplicates',
+      chatModels(['gpt-4o', 'gpt-4o-2024-08-06', 'gpt-6.10-sol', 'gpt-6.2-sol', 'gpt-5.2-pro', 'gpt-5.2-pro-2025-12-11', 'gpt-5.3-codex', 'gpt-image-2', 'whisper-1', 'gpt-realtime', 'gpt-9-2030-01-01', 'gpt-5-search-api']).join()
+        === 'gpt-9-2030-01-01,gpt-6.10-sol,gpt-6.2-sol,gpt-4o');
     const bad = await fetchAfterRestart(base + '/v1/messages', {
       method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: '{"messages":[]}',
     });
@@ -370,22 +452,31 @@ try {
     const { handleOpenAI } = await import('../src/openai.mjs');
     const fetchBeforeProbe = globalThis.fetch;
     const budgets = [];
+    const routedModels = [];
     try {
       globalThis.fetch = async (_url, options) => {
-        budgets.push(JSON.parse(options.body).max_completion_tokens);
+        const payload = JSON.parse(options.body);
+        budgets.push(payload.max_completion_tokens);
+        routedModels.push(payload.model);
         return new Response(JSON.stringify({ choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }] }));
       };
-      for (const content of ['.', 'Reply in one token.']) {
+      for (const [model, content] of [
+        ['claude-opus-5-5', '.'],
+        ['claude-sonnet-5-5', 'Reply in one token.'],
+        ['claude-haiku-5-5', 'Reply in one token.'],
+      ]) {
         const response = Object.assign(new EventEmitter(), { writeHead() {}, end() {} });
         await handleOpenAI({
-          max_tokens: 1, messages: [{ role: 'user', content }],
+          model, max_tokens: 1, messages: [{ role: 'user', content }],
         }, response, { openAIEnvFile: envFile });
       }
     } finally {
       globalThis.fetch = fetchBeforeProbe;
     }
     check('Desktop connection probe gets an OpenAI budget without changing normal requests',
-      budgets.length === 2 && budgets[0] === 32 && budgets[1] === 1);
+      budgets.join(',') === '32,1,1');
+    check('OpenAI routes requested Claude models by slot, including newer Claude IDs',
+      routedModels.join(',') === 'gpt-6.2-sol,gpt-6.1-terra,gpt-5.4-mini');
 
     const references = [{ type: 'tool_reference', tool_name: 'fixture_lookup' }];
     const searchResult = {
@@ -421,6 +512,289 @@ try {
     ccgw('restart');
     const restored = await (await fetchAfterRestart(base + '/health')).json();
     check('provider switches back to Claude Code', restored.provider === 'claude');
+  }
+
+  {
+    const envFile = path.join(home, 'deepseek.env');
+    fs.writeFileSync(envFile, 'DEEPSEEK_API_KEY=sk-deep-smoke\n');
+    ccgw('provider', 'deepseek', '--env-file', envFile);
+    ccgw('restart');
+    const h = await (await fetchAfterRestart(base + '/health')).json();
+    const models = await (await fetchAfterRestart(base + '/v1/models', { headers: auth })).json();
+    const count = await fetchAfterRestart(base + '/v1/messages/count_tokens', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: '{"messages":[{"role":"user","content":"hi"}]}' });
+    check('DeepSeek mode starts without Claude Code and names its models', h.provider === 'deepseek' && h.warm === 0
+      && models.data.map((m) => m.display_name).join() === 'Opus 5.5 · DeepSeek V4 Pro,Sonnet 5 · DeepSeek V4.1 Flash,Haiku 4.5 · DeepSeek V4.1 Flash' && (await count.json()).input_tokens > 0);
+
+    ccgw('provider', 'map', 'deepseek', 'claude-opus-5-5=deepseek-flash', 'claude-sonnet-5=deepseek-flash');
+    const dsConfig = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'));
+    check('DeepSeek map saves only what differs from the default', JSON.stringify(dsConfig.deepseekModelMap) === '{"claude-opus-5-5":"deepseek-flash"}' && dsConfig.inferenceProvider === 'deepseek');
+    ccgw('provider', 'map', 'deepseek', 'claude-opus-5-5=');
+    check('DeepSeek map with no model restores the default', !JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')).deepseekModelMap);
+
+    const { proxyDeepSeek, deepSeekModels } = await import('../src/deepseek.mjs');
+    const { testApiKey } = await import('../src/provider-test.mjs');
+    const realFetch = globalThis.fetch;
+    let sent;
+    let dsMap;
+    const request = { model: 'claude-opus-5-5', messages: [], tools: [{ type: 'custom', name: 'a', input_schema: {} }, { type: 'web_search_20250305', name: 'web_search' }] };
+    const proxy = http.createServer((req, res) => proxyDeepSeek(req, res, { deepseekEnvFile: envFile, deepseekModelMap: dsMap }, request));
+    await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    try {
+      globalThis.fetch = async (url, options) => { sent = { url, ...options }; return new Response('{"ok":1}', { headers: { 'content-type': 'application/json' } }); };
+      const r = await realFetch(`http://127.0.0.1:${proxy.address().port}`, { method: 'POST', headers: { ...auth, connection: 'close' }, body: '{}' });
+      const body = JSON.parse(sent.body);
+      check('DeepSeek proxy uses its own key and drops the custom tool type', r.status === 200 && sent.url === 'https://api.deepseek.com/anthropic/v1/messages'
+        && sent.headers['x-api-key'] === 'sk-deep-smoke' && !sent.headers.authorization && !('type' in body.tools[0]) && body.tools[1].type === 'web_search_20250305' && body.model === 'claude-opus-5-5');
+
+      dsMap = { 'claude-opus-5-5': 'deepseek-flash' };
+      const routed = [];
+      for (const model of ['claude-opus-5-5', 'claude-opus-4-1', 'claude-sonnet-5']) {
+        request.model = model;
+        await realFetch(`http://127.0.0.1:${proxy.address().port}`, { method: 'POST', headers: { ...auth, connection: 'close' }, body: '{}' });
+        routed.push(JSON.parse(sent.body).model);
+      }
+      check('DeepSeek proxy sends mapped slots to their model, older ids included, and leaves the rest', routed.join() === 'deepseek-flash,deepseek-flash,claude-sonnet-5'
+        && deepSeekModels({ deepseekModelMap: dsMap })[0].display_name === 'Opus 5.5 · DeepSeek V4.1 Flash');
+
+      const reply = (status, body) => { globalThis.fetch = async (url, options) => { sent = { url, ...options }; return new Response(JSON.stringify(body), { status }); }; };
+      reply(200, { is_available: true, balance_infos: [{ currency: 'USD', total_balance: '8.50' }] });
+      const rich = await testApiKey('deepseek', 'k');
+      reply(200, { is_available: false, balance_infos: [] });
+      const broke = await testApiKey('deepseek', 'k');
+      reply(429, { error: { code: 'api_key_spend_limit_exceeded', message: 'limit' } });
+      const limited = await testApiKey('openai', 'k');
+      const small = JSON.parse(sent.body).max_completion_tokens <= 32;
+      reply(401, { error: { type: 'authentication_error', message: 'invalid x-api-key' } });
+      const wrong = await testApiKey('anthropic', 'k');
+      reply(200, {});
+      const fine = await testApiKey('anthropic', 'k');
+      globalThis.fetch = async () => { throw new TypeError('fetch failed'); };
+      const offline = await testApiKey('openai', 'k');
+      check('provider test tells a working key from a wrong, empty, limited or unreachable one',
+        rich.ok && !JSON.stringify(rich).includes('8.50') && broke.status === 402 && !limited.ok && limited.code === 'api_key_spend_limit_exceeded' && small
+        && wrong.status === 401 && fine.ok && offline.code === 'network');
+    } finally {
+      globalThis.fetch = realFetch;
+      await new Promise((resolve) => proxy.close(resolve));
+    }
+    ccgw('provider', 'claude');
+    const none = JSON.parse(ccgw('provider', 'test', 'anthropic', '--json'));
+    check('provider test without a key', none.ok === false && none.code === 'no_key');
+  }
+
+  {
+    const envFile = path.join(home, 'anthropic.env');
+    fs.writeFileSync(envFile, 'ANTHROPIC_API_KEY="sk-ant-smoke"\n');
+    ccgw('provider', 'anthropic', '--env-file', envFile);
+    ccgw('restart');
+    const h = await (await fetchAfterRestart(base + '/health')).json();
+    check('Anthropic API mode starts without Claude Code', h.provider === 'anthropic' && h.warm === 0);
+    const denied = await fetchAfterRestart(base + '/v1/models');
+    const unavailable = await fetchAfterRestart(base + '/v1/organizations', { headers: auth });
+    check('Anthropic proxy requires the local key and limits its routes', denied.status === 401 && unavailable.status === 404);
+
+    const { proxyAnthropic } = await import('../src/anthropic.mjs');
+    const originalFetch = globalThis.fetch;
+    const stream = 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
+    let upstream;
+    const proxy = http.createServer((req, res) => proxyAnthropic(req, res, { anthropicEnvFile: envFile }, '/v1/messages', '?beta=true'));
+    await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    try {
+      globalThis.fetch = async (url, options) => {
+        const chunks = [];
+        for await (const chunk of options.body) chunks.push(chunk);
+        upstream = { url, headers: options.headers, redirect: options.redirect, body: Buffer.concat(chunks).toString() };
+        return new Response(stream, { headers: { 'content-type': 'text/event-stream', 'request-id': 'req_smoke' } });
+      };
+      const body = '{"stream":true,"messages":[{"role":"user","content":"hi"}]}';
+      const response = await originalFetch(`http://127.0.0.1:${proxy.address().port}`, {
+        method: 'POST', headers: { ...auth, 'x-api-key': 'local-key', 'anthropic-beta': 'test-beta', connection: 'close' }, body,
+      });
+      check('Anthropic proxy replaces local credentials and preserves request body and beta flags',
+        upstream?.url === 'https://api.anthropic.com/v1/messages?beta=true'
+        && upstream.redirect === 'error' && upstream.headers['x-api-key'] === 'sk-ant-smoke'
+        && !upstream.headers.authorization && upstream.headers['anthropic-beta'] === 'test-beta' && upstream.body === body);
+      check('Anthropic proxy relays streaming responses and request IDs',
+        response.status === 200 && response.headers.get('request-id') === 'req_smoke' && await response.text() === stream);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await new Promise((resolve) => proxy.close(resolve));
+    }
+
+    const { upstreamBody } = await import('../src/anthropic.mjs');
+    check('Anthropic API gets the plain name of a 1M model', JSON.parse(upstreamBody('{"model":"claude-opus-5-5[1m]","max_tokens":1}').text).model === 'claude-opus-5-5'
+      && upstreamBody('{"model":"claude-opus-5-5"}').text === '{"model":"claude-opus-5-5"}' && upstreamBody('{oops').text === '{oops');
+
+    // A chat carried over from another source holds thinking the API did not sign.
+    const { meter } = await import('../src/usage.mjs');
+    const sentBodies = [], lines = [];
+    const chat = { model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'a' }, { role: 'assistant', content: [{ type: 'thinking', thinking: 'x', signature: 'y' }, { type: 'text', text: 'b' }] }, { role: 'user', content: 'c' }] };
+    const refuse = (message, status = 400) => new Response(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message } }), { status });
+    let answers;
+    const metered = http.createServer((req, res) => {
+      meter(res, { provider: 'anthropic', model: 'claude-opus-5-5', log: (l) => lines.push(l) });
+      proxyAnthropic(req, res, { anthropicEnvFile: envFile }, '/v1/messages', '', undefined, JSON.stringify(chat));
+    });
+    await new Promise((resolve) => metered.listen(0, '127.0.0.1', resolve));
+    const ask = async () => { const r = await originalFetch(`http://127.0.0.1:${metered.address().port}`, { method: 'POST', headers: { connection: 'close' }, body: '{}' }); return { status: r.status, text: await r.text() }; };
+    try {
+      globalThis.fetch = async (_url, options) => { sentBodies.push(JSON.parse(options.body)); return answers.shift(); };
+      const events = [{ type: 'message_start', message: { model: 'claude-opus-5-5', usage: { input_tokens: 9, cache_read_input_tokens: 100, output_tokens: 1 } } }, { type: 'content_block_delta', delta: { type: 'text_delta', text: 'say "usage": {"input_tokens": 999} é' } }, { type: 'message_delta', delta: {}, usage: { output_tokens: 42 } }].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join('');
+      // Cut in the middle of lines and of a letter, as a network would.
+      const bytes = new TextEncoder().encode(events);
+      const pieces = new ReadableStream({ start(c) { for (let i = 0; i < bytes.length; i += 7) c.enqueue(bytes.slice(i, i + 7)); c.close(); } });
+      answers = [refuse('messages.1.content.0: Invalid `signature` in `thinking` block'), new Response(pieces, { headers: { 'content-type': 'text/event-stream' } })];
+      const ok = await ask();
+      check('foreign thinking is dropped and the request sent again', ok.status === 200 && ok.text === events && sentBodies.length === 2
+        && sentBodies[1].messages[1].content.length === 1 && sentBodies[1].messages[1].content[0].type === 'text');
+      answers = [refuse('Your credit balance is too low to access the Anthropic API.')];
+      const poor = await ask();
+      check('any other refusal is passed on as it is', poor.status === 400 && poor.text.includes('credit balance') && sentBodies.length === 3);
+      await new Promise((r) => setTimeout(r, 100));
+      check('the log says why a request failed', lines[0].startsWith('anthropic claude-opus-5-5 200 in=109 out=42') && lines[1].includes('400 error: Your credit balance is too low'), lines.join(' | '));
+    } finally {
+      globalThis.fetch = originalFetch;
+      await new Promise((resolve) => metered.close(resolve));
+    }
+  }
+
+  {
+    // Codex CLI, played by test/fake-codex.mjs.
+    const configFile = path.join(home, 'config.json');
+    const codexLog = path.join(home, 'codex-calls.log');
+    fs.writeFileSync(configFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(configFile, 'utf8')), codexPath: path.join(root, 'test/fake-codex.mjs') }));
+    env.FAKE_CODEX_LOG = codexLog;
+    const tested = JSON.parse(ccgw('provider', 'test', 'codex', '--json'));
+    check('provider test codex', tested.ok && tested.detail === 'ChatGPT', JSON.stringify(tested));
+    const list = JSON.parse(ccgw('provider', 'models', 'codex', '--json'));
+    check('provider models codex', list.slots.length === 3 && list.models.join() === 'gpt-6.3-astra,gpt-6.1-terra');
+    ccgw('provider', 'map', 'codex', 'claude-sonnet-5=gpt-6.3-astra');
+    ccgw('provider', 'codex');
+    fs.rmSync(codexLog);
+    const usageFile = path.join(home, 'usage.jsonl');
+    fs.rmSync(usageFile, { force: true });
+    ccgw('restart');
+    const h = await (await fetchAfterRestart(base + '/health')).json();
+    const { data } = await (await fetchAfterRestart(base + '/v1/models', { headers: auth })).json();
+    check('Codex mode starts and names its models', h.provider === 'codex' && data[1].display_name === 'Sonnet 5 · Codex gpt-6.3-astra', data.map((m) => m.display_name).join(', '));
+
+    const post = async (body) => {
+      const r = await fetchAfterRestart(base + '/v1/messages', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ max_tokens: 100, ...body }) });
+      return { status: r.status, text: await r.text() };
+    };
+    const events = (r) => r.text.split('\n').filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5)));
+    const textOf = (r) => events(r).map((e) => e.delta?.text || '').join('');
+    const calls = () => fs.readFileSync(codexLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const user = (content) => ({ role: 'user', content }), assistant = (content) => ({ role: 'assistant', content });
+
+    const one = JSON.parse((await post({ model: 'claude-opus-5-5[1m]', messages: [user('hi')] })).text);
+    check('Codex answers a plain request, without ChatGPT citation marks', one.content[0].text === 'echo: hi .' && one.stop_reason === 'end_turn' && one.usage.input_tokens === 30 && one.usage.cache_read_input_tokens === 20, JSON.stringify(one));
+    const thread = calls().find((c) => c.method === 'thread/start').params;
+    check('Codex runs without its shell, MCP servers or saved threads', thread.environments.length === 0 && thread.sandbox === 'read-only' && thread.approvalPolicy === 'never' && thread.ephemeral && thread.config.mcp_servers.mine.enabled === false);
+
+    const chat = [user('first')];
+    const s1 = await post({ model: 'claude-haiku-4-5-20251001', stream: true, system: 'Be brief.', messages: chat });
+    chat.push(assistant([{ type: 'text', text: textOf(s1) }]), user('second'));
+    const s2 = await post({ model: 'claude-haiku-4-5-20251001', stream: true, system: 'Be brief.', messages: chat });
+    const started = calls().filter((c) => c.method === 'thread/start');
+    check('a follow-up continues its Codex thread', textOf(s2).startsWith('echo: second') && started.length === 2 && started[1].params.baseInstructions === 'Be brief.');
+    check('a default the plan lacks gives way to its own', calls().findLast((c) => c.method === 'turn/start').params.model === 'gpt-6.3-astra');
+
+    const tools = [{ name: 'mcp__wx__get', description: 'd', input_schema: { type: 'object' } }];
+    const ask = [user([{ type: 'text', text: 'weather please' }])];
+    const t1 = await post({ stream: true, tools, messages: ask });
+    const uses = events(t1).filter((e) => e.content_block?.type === 'tool_use').map((e) => e.content_block);
+    check('tool calls made together reach the client together, under their own names', uses.length === 2 && uses.every((u) => u.name === 'mcp__wx__get') && events(t1).some((e) => e.delta?.stop_reason === 'tool_use')
+      && calls().findLast((c) => c.method === 'thread/start').params.dynamicTools[0].name === 'app__wx__get');
+    ask.push(assistant(uses.map((u) => ({ ...u, input: {} }))), user(uses.map((u, i) => ({ type: 'tool_result', tool_use_id: u.id, content: `r${i}` }))));
+    const t2 = await post({ stream: true, tools, messages: ask });
+    check('tool results resume the turn', textOf(t2) === 'tools said r0 + r1', textOf(t2));
+
+    const foreign = await post({ stream: true, tools, messages: [user('weather?'), assistant([{ type: 'thinking', thinking: 'x', signature: 'y' }, { type: 'tool_use', id: 'toolu_x', name: 'mcp__wx__get', input: { a: 1 } }]), user([{ type: 'tool_result', tool_use_id: 'toolu_x', content: 'rain' }])] });
+    const injected = calls().findLast((c) => c.method === 'thread/inject_items').params.items;
+    check('a chat from another source keeps its history', foreign.status === 200 && injected.map((i) => i.type).join() === 'message,function_call,function_call_output' && injected[1].name === 'app__wx__get' && injected[2].output[0].text === 'rain');
+    const limited = await post({ messages: [user('fail')] });
+    check('a used-up plan is a 429 with its reason', limited.status === 429 && limited.text.includes('over the limit'));
+    const unsupported = await post({ messages: [user([{ type: 'document', source: { type: 'base64', data: 'x' } }])] });
+    check('Codex refuses an unsupported block', unsupported.status === 400);
+
+    await new Promise((r) => setTimeout(r, 150));
+    const rows = fs.readFileSync(usageFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    check('every request is counted, with the real model and no text', rows.length === 8 && rows[0].model === 'gpt-6.3-astra' && rows[0].input === 30 && rows[0].output === 7 && rows[0].cacheRead === 20
+      && rows[3].output === 0 && rows[4].output === 14 && rows[6].status === 429 && !JSON.stringify(rows).includes('echo'), JSON.stringify(rows.map((r) => [r.status, r.input, r.output])));
+    const report = JSON.parse(ccgw('usage', '--json'));
+    check('usage adds it up', report.requests === 8 && report.sources[0].name === 'Codex CLI' && report.sources[0].failed === 2 && report.sources[0].total === 6 * 57, JSON.stringify(report.sources));
+    check('usage prints a table', ccgw('usage', '--days', '1').includes('gpt-6.3-astra'));
+
+    // ---- auto route: Claude Code cannot start here, Codex can answer
+    const setConf = (c) => fs.writeFileSync(configFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(configFile, 'utf8')), ...c }));
+    const { faultOf, Router, attempt } = await import('../src/route.mjs');
+    check('auto route: tells the source\'s fault from the request\'s', faultOf(429, '') === 'limit' && faultOf(400, 'Your credit balance is too low') === 'credit' && faultOf(400, 'The Claude Code login expired. Sign in') === 'auth'
+      && faultOf(529, '') === 'down' && !faultOf(400, 'prompt is too long: 250000 tokens') && !faultOf(409, 'conversation is busy') && !faultOf(400, 'messages: at least one message is required'));
+    {
+      // DeepSeek has no readable key here, so it is skipped
+      setConf({ autoRoute: true, autoRouteOrder: ['deepseek', 'codex', 'claude'], deepseekKeySource: undefined, deepseekEnvFile: path.join(home, 'missing.env') });
+      const r = new Router('claude');
+      const first = r.order().join();
+      r.rest('claude', 'limit');
+      const resting = r.order().join(), state = r.state();
+      r.rest('claude', 'limit', '7200');
+      const asked = r.restOf('claude').until - Date.now();
+      r.rest('codex', 'down');
+      const allDown = r.order().join(), held = r.order('codex').join();
+      r.resting.get('claude').until = Date.now() - 1;
+      const back = r.order().join();
+      setConf({ touched: 1 });
+      fs.utimesSync(configFile, new Date(), new Date(Date.now() + 5000));
+      check('auto route: order, rest and return', first === 'claude,codex' && resting === 'codex' && state.serving === 'codex' && state.resting.claude.why === 'limit' && asked > 7_100_000
+        && allDown === 'claude,codex' && held === 'codex,claude' && back === 'claude' && r.order().join() === 'claude,codex', [first, resting, allDown, held, back].join(' | '));
+    }
+    {
+      // A source that fails says nothing to the client; one that works streams at once.
+      const seen = [];
+      const s = http.createServer(async (_req, res) => {
+        const bad = await attempt(res, async () => { res.writeHead(429, { 'retry-after': '9' }); res.write('{"error":'); res.end('{"message":"no"}}'); });
+        const thrown = await attempt(res, async () => { throw new Error('spawn failed'); });
+        seen.push(bad, thrown, res.headersSent);
+        seen.push(await attempt(res, async () => { res.writeHead(200, { 'content-type': 'text/plain' }); res.write('a'); setTimeout(() => res.end('b'), 20); }));
+      });
+      await new Promise((r) => s.listen(0, '127.0.0.1', r));
+      const r = await fetch(`http://127.0.0.1:${s.address().port}`, { headers: { connection: 'close' } });
+      const text = await r.text();
+      s.close();
+      check('auto route: a failed try leaves no trace in the reply', r.status === 200 && text === 'ab' && seen[0].status === 429 && seen[0].headers['retry-after'] === '9' && seen[0].body === '{"error":{"message":"no"}}' && seen[1].status === 500 && seen[2] === false && seen[3] === null);
+    }
+    setConf({ inferenceProvider: 'claude', claudePath: path.join(home, 'no-such-claude'), autoRoute: undefined });
+    ccgw('restart');
+    const rowsNow = () => fs.readFileSync(usageFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const off = await post({ stream: true, messages: [user('hi')] });
+    const autoOf = async () => (await (await fetchAfterRestart(base + '/health')).json()).auto;
+    check('auto route off: the failure is the answer', off.status >= 500 && (await autoOf()).on === false);
+    check('auto route: on from the command line', ccgw('provider', 'auto', 'on').includes('Auto route: on') && ccgw('provider', 'auto', 'order', 'codex,claude').includes('→ Codex CLI'));
+    const moved = await post({ stream: true, messages: [user('hi')] });
+    await new Promise((r) => setTimeout(r, 100));
+    const [passed, took] = rowsNow().slice(-2), now = await autoOf();
+    check('auto route: the next source answers the same request, without a restart', moved.status === 200 && textOf(moved) === 'echo: hi .' && passed.provider === 'claude' && passed.next === 'codex' && took.provider === 'codex' && took.status === 200, JSON.stringify([passed, took]));
+    check('auto route: the failing source rests', now.on && now.serving === 'codex' && now.resting.claude.why === 'down', JSON.stringify(now));
+    const n = rowsNow().length;
+    const turn = [user('weather')];
+    const w1 = await post({ stream: true, tools, messages: turn });
+    const wUses = events(w1).filter((e) => e.content_block?.type === 'tool_use').map((e) => e.content_block);
+    fs.utimesSync(configFile, new Date(), new Date(Date.now() + 9000)); // settings touched: Claude Code is first again
+    const w2 = await post({ stream: true, tools, messages: [...turn, assistant(wUses.map((u) => ({ ...u, input: {} }))), user(wUses.map((u, i) => ({ type: 'tool_result', tool_use_id: u.id, content: `x${i}` })))] });
+    await new Promise((r) => setTimeout(r, 100));
+    check('auto route: a resting source is not asked, and tool results go back to who asked', textOf(w2) === 'tools said x0 + x1' && rowsNow().length === n + 2, textOf(w2));
+    const none = await post({ messages: [user('fail')] });
+    check('auto route: when nobody can, the first failure says so', none.status >= 400 && none.text.includes('ccgw also tried codex: Codex: over the limit'), none.text);
+    const own = await post({ messages: [] });
+    check('auto route: a bad request is not passed around', own.status === 400 && !own.text.includes('also tried'));
+    const auto = JSON.parse(ccgw('provider', 'auto', '--json'));
+    check('auto route: status', auto.on && auto.chosen === 'claude' && auto.standIns[0].id === 'codex' && auto.standIns[0].ready);
+    check('usage: a passed-on try is not a request of its own', JSON.parse(ccgw('usage', '--json')).sources.every((s) => s.name !== 'Claude Code' || s.requests === rowsNow().filter((r) => r.provider === 'claude' && !r.next).length));
+    ccgw('provider', 'auto', 'off');
+    setConf({ claudePath: undefined, autoRouteOrder: undefined });
+    ccgw('provider', 'claude');
+    ccgw('restart');
   }
 
   ccgw('stop');

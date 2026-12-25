@@ -4,9 +4,9 @@
 
 # ccgw
 
-**Use Claude Code or OpenAI with Claude Desktop.**
+**Use Claude Code, the Claude API, or OpenAI with Claude Desktop.**
 
-The Node.js gateway connects Claude Desktop to your logged-in `claude` CLI or to OpenAI using your API key. The native macOS gateway uses Claude Code.
+The Node.js gateway connects Claude Desktop to your logged-in `claude` CLI, to the Claude API, or to OpenAI. The native macOS gateway uses Claude Code.
 
 <p>
   <img alt="Node 18.17+" src="https://img.shields.io/badge/node-18.17%2B-339933?logo=node.js&logoColor=white" />
@@ -74,7 +74,43 @@ The gateway bridges Desktop's tool calls, streams replies as they come and keeps
 - **Tool calls are bridged**, so Desktop's own tools, Cowork and artifacts work as usual.
 - **Fast follow-ups**: one CLI process stays alive per conversation, and a pre-warmed process is ready for the next new one.
 - **Stop keeps the session**: after Stop, the next message carries on in the same Claude Code session instead of rebuilding it from the transcript.
+- **New Claude models appear by themselves**: with Claude Code as the source, the list comes from your `claude` CLI (current and previous version of each model). Keep the CLI up to date.
 - **1M context** models are exposed when your account has them (`expose1m`).
+
+### Use a DeepSeek API key
+
+```sh
+ccgw provider key deepseek
+ccgw provider deepseek
+ccgw restart
+```
+
+ccgw sends messages to DeepSeek's Anthropic-compatible API, which answers Opus with DeepSeek V4 Pro and Sonnet or Haiku with V4.1 Flash. To change that, list the models with `ccgw provider models deepseek` and map any of them: `ccgw provider map deepseek claude-opus-5-5=deepseek-flash`. `--env` and `--env-file PATH` read `DEEPSEEK_API_KEY` instead of a saved key.
+
+`ccgw provider test deepseek` (or `claude`, `codex`, `anthropic`, `openai`) checks that a key or sign-in works. For OpenAI and Anthropic it sends one very short message, which also shows an empty balance or a spend limit.
+
+### Use an Anthropic API key
+
+Choose **Enter or change Anthropic API key**, **Switch to Anthropic API**, then **Restart** in the terminal menu. The same options are available from the CLI:
+
+```sh
+ccgw provider key anthropic
+ccgw provider anthropic
+ccgw restart
+```
+
+You can also run `ccgw provider anthropic --env` with `ANTHROPIC_API_KEY` exported in the gateway's environment, or select a dotenv file with `--env-file PATH`. Claude Desktop connects using the local gateway key from `ccgw info`. ccgw sends model discovery, Messages (including streaming and tools), and token counting to the Claude API using the Anthropic key.
+
+### Use the Codex CLI as the inference provider
+
+If the [Codex CLI](https://developers.openai.com/codex/cli) is installed and signed in (`codex login`), Claude Desktop can run on your ChatGPT plan, without an API key:
+
+```bash
+ccgw provider codex
+ccgw restart
+```
+
+ccgw keeps one `codex app-server` running and gives each conversation its own unsaved thread with Desktop's tools. Codex's own shell, MCP servers, plugins and hooks are switched off in these threads; your global `~/.codex/AGENTS.md` still applies, because Codex has no switch for it. Text, images, streaming, tools and web search work; PDF blocks do not. Opus maps to GPT-6.3 Astra, Sonnet to GPT-6.1 Terra and Haiku to GPT-5.6 Luna, or to your plan's default model when it lacks one of them. Change that with `ccgw provider models codex` and `ccgw provider map codex claude-opus-5-5=gpt-6.2-sol`.
 
 ### Use OpenAI as the inference provider
 
@@ -88,7 +124,7 @@ ccgw provider openai --env-file /path/to/project/.env
 ccgw restart
 ```
 
-The file must define `OPENAI_API_KEY`. ccgw stores the file path and reads the key when sending a request. Use `ccgw provider openai --env` to read `OPENAI_API_KEY` from the gateway process's environment instead. The default model is `gpt-5.4-mini`; select another OpenAI model with `--model ID`. To map GPT-6.2 Sol to the Opus 5.5 slot, choose **Set OpenAI model and Claude slot** in the menu, enter `gpt-6.2-sol`, and select **Opus 5.5**. The command-line equivalent is `ccgw provider openai --model gpt-6.2-sol --alias claude-opus-5-5`. Claude Desktop still connects to ccgw with the base URL and local gateway key shown by `ccgw info`. Start a new chat after switching so the new provider receives a fresh conversation.
+The file must define `OPENAI_API_KEY`. ccgw stores the file path and reads the key when sending a request. Use `ccgw provider openai --env` to read `OPENAI_API_KEY` from the gateway process's environment instead. Claude Desktop automatically maps Opus 5.5 to GPT-6.2 Sol, Sonnet to GPT-6.1 Terra, and Haiku to GPT-5.4 mini. Existing overrides still apply to their selected slot. To choose the OpenAI model behind each Claude model, list yours with `ccgw provider models`, then map any slot: `ccgw provider map claude-opus-5-5=gpt-6.3-astra` (add more pairs to map more; an empty model restores that slot's default). This does not change the provider in use. Use `ccgw provider openai --auto` to restore all default mappings. Claude Desktop still connects to ccgw with the base URL and local gateway key shown by `ccgw info`. Start a new chat after switching so the new provider receives a fresh conversation.
 
 OpenAI mode supports text, images, streaming, and client-side function tools. Anthropic hosted tools and document blocks require the Claude Code provider. To switch back, run `ccgw provider claude` and `ccgw restart`. Both providers are also selectable from the terminal menu.
 
@@ -375,6 +411,21 @@ Signing in to figma.com:
 </details>
 
 ---
+
+## Switch provider on failure (auto route)
+
+```bash
+ccgw provider auto on
+ccgw provider auto order codex,anthropic   # optional: who may take over, in this order
+```
+
+When the provider you chose hits its limit, runs out of credit, loses its sign-in or stops responding, ccgw sends the same message to the next one, so the chat goes on. The failing provider rests (10 minutes for a limit or missing credit, less for an outage, or as long as the provider asks) and is then tried again. A request that is itself at fault, such as a prompt that is too long, is not passed around, and a reply that breaks off halfway cannot be moved: only the next message goes elsewhere.
+
+Without an order, every provider that is set up may take over, **including API keys billed per token**. `ccgw provider auto` shows the order and who is resting. Changes apply at once, without a restart; `ccgw provider auto off` turns it off.
+
+## Token usage
+
+ccgw adds one line per request to `~/.ccgw/usage.jsonl`: time, provider, model, tokens in and out, cached tokens, duration and status, plus the provider's message when a request fails. The text of your chats is never written there. `ccgw usage` adds it up per provider and model (`--days N`, `--json`), and the panel app draws it over time. Counting starts with the first request after updating and restarting ccgw.
 
 ## Login from another tool (credential provider)
 
